@@ -82,7 +82,7 @@ final class ExaltTelemetry {
     /** A new random id; the server can no longer tie new reports to the old ones. */
     static void resetId(Context c) { Exalt.prefs(c).edit().remove("telemetry_id").commit(); }
 
-    static final String QUESTION = "Help improve ExaltDS by sharing anonymous diagnostics?\n\n"
+    static final String QUESTION = "Help improve " + Glass.APP_NAME + " by sharing anonymous diagnostics?\n\n"
             + "Shared: device model, chipset and GPU names, Android version, RAM, frame-rate and frame-time totals with the "
             + "device's heat-throttling state, and where a crash happened (library and offset), tied to a random ID.\n\n"
             + "Never shared: your name, accounts, IP address, files, saves or game data.\n\n"
@@ -262,7 +262,7 @@ final class ExaltTelemetry {
         o.put("app", "ExaltDS " + ExaltUpdater.currentVersion(context));
         JSONObject d = new JSONObject();
         d.put("model", Build.MANUFACTURER + " " + Build.MODEL);
-        d.put("soc", (Build.SOC_MANUFACTURER + " " + Build.SOC_MODEL).trim());
+        d.put("soc", Diagnostics.soc().trim());
         d.put("hardware", Build.HARDWARE);
         d.put("android", Build.VERSION.RELEASE);
         d.put("sdk", Build.VERSION.SDK_INT);

@@ -736,6 +736,8 @@ impl Menus {
                 rasterizer(ui, &mut settings.hardware_rasterizer);
                 ui.add_enabled_ui(settings.hardware_rasterizer, |ui| {
                     resolution(ui, &mut settings.resolution);
+                    let halves = zakuro_gpu::bottom_scale(settings.resolution, true).is_some();
+                    ui.add_enabled_ui(halves, |ui| half_res_bottom(ui, &mut settings.half_res_bottom));
                     texture_packs(ui, &mut settings.texture_packs);
                 });
                 let interpolates = settings.hardware_rasterizer && settings.renderer == Renderer::Vulkan;
@@ -753,7 +755,7 @@ impl Menus {
                 ui.checkbox(&mut settings.swap_eyes, "Swap eyes")
                     .on_hover_text("Each eye gets the other's picture, for viewing cross-eyed, glasses worn the other way round, or a monitor whose rows start with the other eye.");
                 ui.label(
-                    RichText::new("F9 switches them while playing, F10 between the top and the bottom screen alone.").weak(),
+                    RichText::new("F9 switches them while playing, F10 between the top and the bottom screen alone, or in one screen shows the bottom one over the top.").weak(),
                 );
                 ui.label(RichText::new("The presenter changes the next time Zakuro starts, the 3D with the next game.").weak());
 
@@ -893,6 +895,8 @@ impl Menus {
                 ui.heading("Graphics");
                 own(ui, &mut game.hardware_rasterizer, &general.hardware_rasterizer, rasterizer);
                 own(ui, &mut game.resolution, &general.resolution, resolution);
+                let halves = zakuro_gpu::bottom_scale(game.resolution.unwrap_or(general.resolution), true).is_some();
+                ui.add_enabled_ui(halves, |ui| own(ui, &mut game.half_res_bottom, &general.half_res_bottom, half_res_bottom));
                 own(ui, &mut game.texture_packs, &general.texture_packs, texture_packs);
                 own(ui, &mut game.frame_interpolation, &general.frame_interpolation, interpolation);
                 own(ui, &mut game.scale, &general.scale, window_scale);
@@ -1048,6 +1052,11 @@ fn rasterizer(ui: &mut egui::Ui, value: &mut bool) {
 fn resolution(ui: &mut egui::Ui, value: &mut u32) {
     ui.add(egui::Slider::new(value, 1..=8).text("Resolution").suffix("x"))
         .on_hover_text("How many times the console's resolution the 3D is drawn at. Past what the window shows, the extra pixels smooth the edges, at a cost to the GPU that grows fast.");
+}
+
+fn half_res_bottom(ui: &mut egui::Ui, value: &mut bool) {
+    ui.checkbox(value, "Half-resolution bottom screen")
+        .on_hover_text("Draws the bottom screen at half the resolution, 1x at 2x and 2x at 4x, which saves the GPU time. It takes 2x or 4x and does nothing at the others.");
 }
 
 fn texture_packs(ui: &mut egui::Ui, value: &mut bool) {

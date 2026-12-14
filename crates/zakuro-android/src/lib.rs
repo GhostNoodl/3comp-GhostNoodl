@@ -6,6 +6,8 @@ mod logo;
 #[cfg(any(target_os = "android", test))]
 mod cart_art;
 #[cfg(any(target_os = "android", test))]
+mod banner_model;
+#[cfg(any(target_os = "android", test))]
 mod backdrop;
 #[cfg(target_os = "android")]
 mod audio;
@@ -19,6 +21,8 @@ mod bridge;
 #[cfg(any(target_os = "android", test))]
 mod driver;
 #[cfg(any(target_os = "android", test))]
+mod flight;
+#[cfg(any(target_os = "android", test))]
 mod geometry;
 #[cfg(any(target_os = "android", test))]
 mod input;
@@ -31,6 +35,8 @@ mod presentation;
 #[cfg(any(target_os = "android", test))]
 mod pages;
 #[cfg(target_os = "android")]
+mod precompile;
+#[cfg(target_os = "android")]
 mod recall;
 #[cfg(target_os = "android")]
 mod movie_codec;
@@ -42,6 +48,8 @@ mod hd_locate;
 mod setup;
 #[cfg(any(target_os = "android", test))]
 mod setup_game;
+#[cfg(any(target_os = "android", test))]
+mod code_cache;
 #[cfg(target_os = "android")]
 mod runtime;
 #[cfg(target_os = "android")]
@@ -57,7 +65,16 @@ pub fn android_main(app: android_activity::AndroidApp) {
     platform::init_log();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime::run(&app)));
     match result {
-        Ok(Ok(())) => {}
+        Ok(Ok(runtime::Ended::Destroyed)) => {}
+        Ok(Ok(runtime::Ended::Stopped)) => {
+            // android_main must not return before the activity is destroyed: android-activity's glue would then drop
+            // its state on the UI thread and detach the input queue from this thread's looper after it is gone, a
+            // SIGSEGV in Looper::removeFd (every Quit crashed the game process this way). Waiting lets this thread
+            // detach it.
+            platform::finish(&app);
+            platform::wait_for_destroy(&app);
+            return;
+        }
         Ok(Err(error)) => {
             if platform::report_error(&app, &error) {
                 platform::wait_for_destroy(&app);

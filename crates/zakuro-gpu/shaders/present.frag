@@ -1,8 +1,10 @@
 #version 450
-// compiled twice, as it is and with STEREO defined, which draws the top
-// screen's two pictures in one for 3D:
+// compiled three times, as it is, with STEREO defined, which draws the top
+// screen's two pictures in one for 3D, and with PANEL defined, which draws a
+// piece of a screen with its alpha, premultiplied, for a blending pipeline:
 //   glslc present.frag -o present.frag.spv
 //   glslc -DSTEREO present.frag -o present_stereo.frag.spv
+//   glslc -DPANEL present.frag -o present_panel.frag.spv
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 colour;
 layout(set = 0, binding = 0) uniform sampler2D screen;
@@ -18,6 +20,11 @@ layout(push_constant) uniform Crop {
     layout(offset = 16) vec4 area;
     vec4 bounds;
     int mode;
+#ifdef PANEL
+    // above 0, the piece is a veil instead: black of this alpha, which dims
+    // what lies under it
+    float veil;
+#endif
 #ifdef STEREO
     // how the eyes are shown, 1 in red and cyan, 2 on alternate rows,
     // whether they swap, then where the right eye's picture lies
@@ -34,7 +41,7 @@ layout(push_constant) uniform Crop {
 // higher resolution should. one drawn smaller is filtered as asked. a
 // little over a texel a pixel still counts as one, at 1:1 the derivatives
 // land on either side of it.
-vec3 shown(sampler2D image, vec4 area, vec4 bounds) {
+vec4 shown(sampler2D image, vec4 area, vec4 bounds) {
     vec2 at = area.xy + uv * area.zw;
     vec2 size = vec2(textureSize(image, 0));
     vec2 covered = fwidth(at) * size;
@@ -51,15 +58,15 @@ vec3 shown(sampler2D image, vec4 area, vec4 bounds) {
             vec2 blend = clamp((fract(centred) - 0.5) * scale + 0.5, 0.0, 1.0);
             at = (floor(centred) + 0.5 + blend) / size;
         }
-        return texture(image, clamp(at, bounds.xy, bounds.zw)).rgb;
+        return texture(image, clamp(at, bounds.xy, bounds.zw));
     }
     // each sample is bilinear, so it already averages its four texels
     ivec2 taps = ivec2(clamp(ceil(covered), 1.0, 4.0));
-    vec3 sum = vec3(0.0);
+    vec4 sum = vec4(0.0);
     for (int y = 0; y < taps.y; y++) {
         for (int x = 0; x < taps.x; x++) {
             vec2 offset = ((vec2(x, y) + 0.5) / vec2(taps) - 0.5) * covered / size;
-            sum += texture(image, clamp(at + offset, bounds.xy, bounds.zw)).rgb;
+            sum += texture(image, clamp(at + offset, bounds.xy, bounds.zw));
         }
     }
     return sum / float(taps.x * taps.y);
@@ -67,8 +74,8 @@ vec3 shown(sampler2D image, vec4 area, vec4 bounds) {
 
 void main() {
 #ifdef STEREO
-    vec3 left = shown(screen, crop.area, crop.bounds);
-    vec3 right = shown(right_eye, crop.right_area, crop.right_bounds);
+    vec3 left = shown(screen, crop.area, crop.bounds).rgb;
+    vec3 right = shown(right_eye, crop.right_area, crop.right_bounds).rgb;
     if (crop.swap != 0) {
         vec3 other = left;
         left = right;
@@ -84,7 +91,9 @@ void main() {
         // window rows from the top, even ones the left eye's
         colour = vec4((int(gl_FragCoord.y) & 1) == 0 ? left : right, 1.0);
     }
+#elif defined(PANEL)
+    colour = crop.veil > 0.0 ? vec4(0.0, 0.0, 0.0, crop.veil) : shown(screen, crop.area, crop.bounds);
 #else
-    colour = vec4(shown(screen, crop.area, crop.bounds), 1.0);
+    colour = vec4(shown(screen, crop.area, crop.bounds).rgb, 1.0);
 #endif
 }

@@ -63,10 +63,20 @@ final class SaveArchive {
         }
     }
 
+    /** Where undoRestore parks the live saves while it swaps the two copies. */
+    private static final String UNDO_SWAP = "user.swap-undo";
+
     static void recover(File filesDir, String titleId) throws IOException {
         Path parent = parent(filesDir, titleId), user = parent.resolve("user"), previous = parent.resolve("user.previous");
         checkDirectory(user); checkDirectory(previous);
-        if (!exists(user) && exists(previous)) Files.move(previous, user);
+        Path swap = parent.resolve(UNDO_SWAP);
+        checkDirectory(swap);
+        // An undoRestore cut short: finish its renames. With all three there, nothing is half done, so all stay.
+        if (exists(swap) && !(exists(user) && exists(previous))) {
+            if (!exists(user) && exists(previous)) Files.move(previous, user);
+            // when only the parked copy survives, it goes back as the live save
+            Files.move(swap, exists(user) ? previous : user);
+        } else if (!exists(user) && exists(previous)) Files.move(previous, user);
         // Unknown staging/retired directories may be the only surviving copy: never sweep them.
     }
 
@@ -111,15 +121,33 @@ final class SaveArchive {
             try (FileOutputStream output = new FileOutputStream(archive.toFile())) {
                 copy(in, output, MAX_ZIP_BYTES); output.getFD().sync();
             }
-            byte[] head;
-            try (InputStream first = Files.newInputStream(archive)) { head = Streams.readUpTo(first, 4); }
-            if (head.length < 4 || head[0] != 'P' || head[1] != 'K')
-                throw new IOException("This isn't a save backup ZIP. For one save file use Import one save file; for Azahar's save folder use Import saves from Azahar.");
-            List<CentralEntry> entries = centralDirectory(archive);
-            Files.createDirectory(staged);
-            extract(archive, staged, titleId, entries);
+            stageZip(archive, staged, titleId);
             commit(filesDir, titleId, parent, staged);
         } finally { cleanup(work); }
+    }
+
+    /** Validates the draft with the same extraction checks as a restore, without changing either save copy. */
+    static void validateImportDraft(File filesDir, String titleId) throws IOException {
+        Path draft = importDraft(filesDir, titleId);
+        Path work = Files.createTempDirectory(draft.getParent(), "save-stage-");
+        try {
+            stageZip(draft, work.resolve("user"), titleId);
+        } catch (IOException | RuntimeException failure) {
+            try { deleteTree(work); }
+            catch (IOException cleanup) { failure.addSuppressed(cleanup); }
+            throw failure;
+        }
+        deleteTree(work);
+    }
+
+    private static void stageZip(Path archive, Path staged, String titleId) throws IOException {
+        byte[] head;
+        try (InputStream first = Files.newInputStream(archive)) { head = Streams.readUpTo(first, 4); }
+        if (head.length < 4 || head[0] != 'P' || head[1] != 'K')
+            throw new IOException("This isn't a save backup ZIP. For one save file use Import one save file; for Azahar's save folder use Import saves from Azahar.");
+        List<CentralEntry> entries = centralDirectory(archive);
+        Files.createDirectory(staged);
+        extract(archive, staged, titleId, entries);
     }
 
     // Swaps the validated staged tree in as the live save, keeping the old one as user.previous.
@@ -155,16 +183,14 @@ final class SaveArchive {
 
     /**
      * Puts the saves from before the last restore or import back, keeping the current ones as the new user.previous (so
-     * undoing twice goes forward again). A cut-short swap leaves the current saves in user.swap-*, which is never swept.
+     * undoing twice goes forward again). Recovery finishes this swap if the process stops between renames.
      */
     static void undoRestore(File filesDir, String titleId) throws IOException {
         recover(filesDir, titleId);
         Path parent = parent(filesDir, titleId), user = parent.resolve("user"), previous = parent.resolve("user.previous");
         if (!exists(previous)) throw new IOException("There are no earlier saves to go back to.");
-        Path swap = parent.resolve("user.swap-" + UUID.randomUUID());
-        Files.move(user, swap);
-        Files.move(previous, user);
-        Files.move(swap, previous);
+        Files.move(user, parent.resolve(UNDO_SWAP));
+        recover(filesDir, titleId);
     }
 
     /** The game's save slot files (savedata/<title>/*): the only places a loose save file may go. */
@@ -288,6 +314,7 @@ final class SaveArchive {
             try (InputStream in = source.read(metadata.id)) {
                 byte[] format = Streams.readUpTo(in, 4097);
                 if (format.length == 0 || format.length > 4096) throw new IOException("Unexpected Azahar save metadata size: " + format.length);
+                checkWhole(metadata, format.length);
                 Files.write(savedata.resolve(titleId + ".format"), format);
             }
             commit(filesDir, titleId, parent, staged);
@@ -321,6 +348,12 @@ final class SaveArchive {
         return null;
     }
 
+    /** A cloud folder can end a file early without an error: half a save must not replace the one here. */
+    private static void checkWhole(ImportPlan.Entry file, long copied) throws IOException {
+        if (file.size >= 0 && copied != file.size)
+            throw new IOException("\"" + file.name + "\" was cut short or changed while it was read (" + copied + " of " + file.size + " bytes). Nothing was imported.");
+    }
+
     // Copies a source folder with the same name, depth, count and size limits as a ZIP backup.
     private static void copyFrom(ImportPlan.Source source, ImportPlan.Entry dir, Path target, int depth, long[] totals) throws IOException {
         if (depth > MAX_DEPTH) throw new IOException("Azahar save folder too deep");
@@ -333,6 +366,7 @@ final class SaveArchive {
             if (kid.directory) { copyFrom(source, kid, to, depth + 1, totals); continue; }
             try (InputStream in = source.read(kid.id); OutputStream out = new FileOutputStream(to.toFile())) {
                 long size = copy(in, out, MAX_BYTES - totals[2]);
+                checkWhole(kid, size);
                 totals[2] += size;
                 if (size > 0) totals[1]++;
             }
@@ -537,7 +571,7 @@ final class SaveArchive {
     private static void validateName(String name) throws IOException {
         if (name.equals(MANIFEST)) return;
         if (!name.startsWith("user/") || name.length() > 4096 || name.indexOf('\\') >= 0)
-            throw new IOException("Not a Zakuro save path: " + name + ". The ZIP must contain save-manifest.txt and the user folder from an exported backup.");
+            throw new IOException("Not a saves ZIP path: " + name + ". The ZIP must contain save-manifest.txt and the user folder from an exported backup.");
         String bare = name.endsWith("/") ? name.substring(0, name.length() - 1) : name;
         String[] parts = bare.split("/", -1);
         if (parts.length > MAX_DEPTH + 1) throw new IOException("ZIP path too deep");
@@ -686,7 +720,7 @@ final class SaveArchive {
                 zip.closeEntry();
             }
             if (zip.getNextEntry() != null) throw new IOException("Incomplete save archive");
-            if (!manifestSeen) throw new IOException("Not a Zakuro save backup: save-manifest.txt is missing. Start from a ZIP made with Export ZIP.");
+            if (!manifestSeen) throw new IOException("Not a saves ZIP: save-manifest.txt is missing. Start from a ZIP made with Export ZIP.");
             if (!meaningful) throw new IOException("The backup contains no save files.");
         }
     }

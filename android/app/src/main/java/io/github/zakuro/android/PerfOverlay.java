@@ -63,7 +63,7 @@ final class PerfOverlay extends View {
         setVisibility(level == 0 ? GONE : VISIBLE);
         nextText = nextTemps = 0;
         removeCallbacks(tick);
-        if (level > 0) post(tick);
+        if (level > 0 && isShown() && getWindowVisibility() == VISIBLE) post(tick);
         requestLayout(); invalidate();
     }
 
@@ -86,6 +86,12 @@ final class PerfOverlay extends View {
     private float contentWidth() { return textWidth() + graphW; }
 
     @Override protected void onDetachedFromWindow() { removeCallbacks(tick); super.onDetachedFromWindow(); }
+
+    @Override public void onVisibilityAggregated(boolean visible) {
+        super.onVisibilityAggregated(visible);
+        removeCallbacks(tick);
+        if (visible && level > 0) post(tick);
+    }
 
     private void sample() {
         int n = source.frameTimes(ring);
@@ -127,20 +133,21 @@ final class PerfOverlay extends View {
     }
 
     @Override protected void onMeasure(int w, int h) {
+        int available = MeasureSpec.getMode(w) == MeasureSpec.UNSPECIFIED ? span : Math.min(span, MeasureSpec.getSize(w));
         k = size;
         textSize(k);
         float fixed = textWidth();
         graphW = level >= 2 ? BARS * 1.5f * d * k : 0;
-        if (fixed + graphW > span && level >= 2) graphW = Math.max(BARS * 0.75f * d * k, span - fixed);
-        if (fixed + graphW > span) {
+        if (fixed + graphW > available && level >= 2) graphW = Math.max(BARS * 0.75f * d * k, available - fixed);
+        if (fixed + graphW > available) {
             // still too wide with the thinnest graph: the text, gaps and graph are all linear in k, so scaling k by the
             // shortfall makes the readout as wide as the span (1 % less for the rounding of text widths)
-            float f = 0.99f * span / (fixed + graphW);
+            float f = 0.99f * available / (fixed + graphW);
             k *= f;
             textSize(k);
             graphW *= f;
         }
-        if (docked) setMeasuredDimension(span, dockedHeight);
+        if (docked) setMeasuredDimension(available, dockedHeight);
         else setMeasuredDimension((int) Math.ceil(contentWidth()), (int) Math.ceil(26 * d));
     }
 

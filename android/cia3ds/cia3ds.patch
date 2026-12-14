@@ -1,0 +1,206 @@
+diff --git a/native/CMakeLists.txt b/native/CMakeLists.txt
+index da70566..51dbb5e 100644
+--- a/native/CMakeLists.txt
++++ b/native/CMakeLists.txt
+@@ -52,6 +52,28 @@ add_library(cia3ds_hw_aes_static STATIC ${CMAKE_CURRENT_SOURCE_DIR}/aes_armv8.c)
+ target_include_directories(cia3ds_hw_aes_static PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+ 
+ set(CTR_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/Project_CTR)
++
++#-----------------------------------------------------------------------------
++# The AES key table (README "Keys"): its plaintext is only in a local, git-ignored file. Each configure seals it
++# under a fresh random key into a header in the build folder; keys/cia3ds_keys.c opens it at run time.
++#-----------------------------------------------------------------------------
++set(CIA3DS_KEY_FILE "${CMAKE_CURRENT_SOURCE_DIR}/keys.local.txt" CACHE FILEPATH "The plaintext AES key table (README, Keys)")
++if(NOT EXISTS "${CIA3DS_KEY_FILE}")
++    message(FATAL_ERROR "The cia3ds key table is missing: ${CIA3DS_KEY_FILE}. Delete this folder and run "
++        "android/cia3ds/fetch.py, which makes both (README, Keys).")
++endif()
++find_package(Python3 REQUIRED COMPONENTS Interpreter)
++set(CIA3DS_KEY_SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/tools/cia3ds_keys.py)
++set(CIA3DS_KEY_HEADER_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated)
++execute_process(
++    COMMAND ${Python3_EXECUTABLE} -I ${CIA3DS_KEY_SCRIPT} seal ${CIA3DS_KEY_FILE} ${CIA3DS_KEY_HEADER_DIR}/cia3ds_key_blob.h
++    RESULT_VARIABLE CIA3DS_SEAL_RESULT
++    ERROR_VARIABLE CIA3DS_SEAL_ERROR
++)
++if(NOT CIA3DS_SEAL_RESULT EQUAL 0)
++    message(FATAL_ERROR "Sealing the cia3ds key table failed: ${CIA3DS_SEAL_ERROR}")
++endif()
++set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CIA3DS_KEY_FILE} ${CIA3DS_KEY_SCRIPT})
+ set(CTRTOOL_ROOT ${CTR_ROOT}/ctrtool)
+ set(MAKEROM_ROOT ${CTR_ROOT}/makerom)
+ 
+@@ -67,6 +89,13 @@ target_include_directories(mbedtls_static PUBLIC ${MBEDTLS_ROOT}/include)
+ target_include_directories(mbedtls_static PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+ target_link_libraries(mbedtls_static PUBLIC cia3ds_hw_aes_static)
+ 
++add_library(cia3ds_keys_static STATIC ${CMAKE_CURRENT_SOURCE_DIR}/keys/cia3ds_keys.c)
++target_include_directories(cia3ds_keys_static
++    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/keys
++    PRIVATE ${CIA3DS_KEY_HEADER_DIR}
++)
++target_link_libraries(cia3ds_keys_static PRIVATE mbedtls_static log)
++
+ #-----------------------------------------------------------------------------
+ # libfmt (header + 2 .cc).
+ #-----------------------------------------------------------------------------
+@@ -112,7 +141,7 @@ target_include_directories(nintendo_n3ds_static PUBLIC
+     ${TC_ROOT}/include
+     ${BES_ROOT}/include
+ )
+-target_link_libraries(nintendo_n3ds_static PUBLIC toolchain_static broadon_es_static)
++target_link_libraries(nintendo_n3ds_static PUBLIC toolchain_static broadon_es_static cia3ds_keys_static)
+ 
+ #-----------------------------------------------------------------------------
+ # ctrtool itself, built as a static lib. We rename main() so the binary is
+@@ -135,6 +164,7 @@ target_include_directories(ctrtool_static PUBLIC
+     ${FMT_ROOT}/include
+ )
+ target_link_libraries(ctrtool_static PUBLIC
++    cia3ds_keys_static
+     nintendo_n3ds_static
+     broadon_es_static
+     toolchain_static
+@@ -191,6 +221,7 @@ target_include_directories(makerom_static PUBLIC
+     ${CMAKE_CURRENT_SOURCE_DIR}/patch
+ )
+ target_link_libraries(makerom_static PUBLIC
++    cia3ds_keys_static
+     makerom_mbedtls_static
+     blz_static
+     yaml_static
+@@ -215,6 +246,7 @@ target_include_directories(cia3ds PRIVATE
+     ${MAKEROM_ROOT}/src
+ )
+ target_link_libraries(cia3ds PRIVATE
++    cia3ds_keys_static
+     ctrtool_static
+     makerom_static
+     cia3ds_hw_aes_static
+diff --git a/native/jni/cia3ds_jni.cpp b/native/jni/cia3ds_jni.cpp
+index 14b062e..871c011 100644
+--- a/native/jni/cia3ds_jni.cpp
++++ b/native/jni/cia3ds_jni.cpp
+@@ -26,6 +26,7 @@
+ extern "C" {
+ #include "ncch_flags.h"
+ #include "aes_armv8.h"
++#include "cia3ds_keys.h"
+ int makerom_main(int argc, char *argv[]);
+ }
+ 
+@@ -38,6 +39,14 @@ int ctrtool_main(int argc, char *argv[], char *envp[]);
+ #define LOGW(...) __android_log_print(ANDROID_LOG_WARN,  LOG_TAG, __VA_ARGS__)
+ #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+ 
++// The key table is decrypted only while an entry point runs ctrtool and makerom, and wiped when it returns.
++struct KeysOpen {
++    KeysOpen() { cia3ds_keys_open(); }
++    ~KeysOpen() { cia3ds_keys_close(); }
++    KeysOpen(const KeysOpen &) = delete;
++    KeysOpen &operator=(const KeysOpen &) = delete;
++};
++
+ namespace {
+ 
+ std::atomic<bool> g_cancel{false};
+@@ -836,6 +845,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
+     jobject logCallback,
+     jobject seedFetcherCallback) {
+ 
++    KeysOpen keys;
+     const char *seeddb_c = env->GetStringUTFChars(jSeedDb, nullptr);
+     const char *tmp_c    = env->GetStringUTFChars(jTmpDir, nullptr);
+     const char *orig_c   = env->GetStringUTFChars(jOriginalName, nullptr);
+@@ -1391,6 +1401,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
+     jint inFd, jstring jSeedDb, jstring jTmpDir,
+     jobject seedFetcherCallback) {
+ 
++    KeysOpen keys;
+     const char *seeddb_c = env->GetStringUTFChars(jSeedDb, nullptr);
+     const char *tmp_c    = env->GetStringUTFChars(jTmpDir, nullptr);
+     std::string seeddb_path = seeddb_c;
+diff --git a/native/third_party/Project_CTR/ctrtool/deps/libnintendo-n3ds/src/CtrKeyGenerator.cpp b/native/third_party/Project_CTR/ctrtool/deps/libnintendo-n3ds/src/CtrKeyGenerator.cpp
+index 37c76c0..0c9e1fd 100644
+--- a/native/third_party/Project_CTR/ctrtool/deps/libnintendo-n3ds/src/CtrKeyGenerator.cpp
++++ b/native/third_party/Project_CTR/ctrtool/deps/libnintendo-n3ds/src/CtrKeyGenerator.cpp
+@@ -1,4 +1,5 @@
+ #include <ntd/n3ds/CtrKeyGenerator.h>
++#include "cia3ds_keys.h" /* the key table, supplied at run time (README "Keys") */
+ 
+ void ntd::n3ds::CtrKeyGenerator::GenerateKey(const uint8_t *x, const uint8_t *y, uint8_t *key)
+ {
+diff --git a/native/third_party/Project_CTR/ctrtool/src/KeyBag.cpp b/native/third_party/Project_CTR/ctrtool/src/KeyBag.cpp
+index 7ab7fc1..47d8d90 100644
+--- a/native/third_party/Project_CTR/ctrtool/src/KeyBag.cpp
++++ b/native/third_party/Project_CTR/ctrtool/src/KeyBag.cpp
+@@ -1,7 +1,18 @@
+ #include "KeyBag.h"
++#include "cia3ds_keys.h" /* the key table, supplied at run time (README "Keys") */
++
++#include <cstring>
+ 
+ #include <tc/cli/FormatUtil.h>
+ 
++// cia3ds: the keys come from the run-time table (cia3ds_keys.h); none is in this file.
++static ctrtool::KeyBag::Aes128Key cia3ds_aes_key(size_t index)
++{
++	ctrtool::KeyBag::Aes128Key key;
++	memcpy(key.data(), cia3ds_key(index), key.size());
++	return key;
++}
++
+ ctrtool::KeyBagInitializer::KeyBagInitializer(bool isDev, const tc::Optional<std::string>& fallback_title_key_str, const tc::Optional<tc::io::Path>& seed_db_path, const tc::Optional<std::string>& fallback_seed_str)
+ {
+ 	// add static data
+diff --git a/native/third_party/Project_CTR/makerom/src/aes_keygen.c b/native/third_party/Project_CTR/makerom/src/aes_keygen.c
+index ff8bb1c..6a58835 100644
+--- a/native/third_party/Project_CTR/makerom/src/aes_keygen.c
++++ b/native/third_party/Project_CTR/makerom/src/aes_keygen.c
+@@ -1,4 +1,5 @@
+ #include "aes_keygen.h"
++#include "cia3ds_keys.h" /* the key table, supplied at run time (README "Keys") */
+ 
+ // 128bit wrap-around math
+ int32_t wrap_index(int32_t i)
+diff --git a/native/third_party/Project_CTR/makerom/src/pki/dev.h b/native/third_party/Project_CTR/makerom/src/pki/dev.h
+index 30c089b..50357fa 100644
+--- a/native/third_party/Project_CTR/makerom/src/pki/dev.h
++++ b/native/third_party/Project_CTR/makerom/src/pki/dev.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include "cia3ds_keys.h" /* the key table, supplied at run time (README "Keys") */
+ #include "rsa_key.h"
+ 
+ #ifdef PKI_LEGACY
+diff --git a/native/third_party/Project_CTR/makerom/src/pki/dev_legacy.h b/native/third_party/Project_CTR/makerom/src/pki/dev_legacy.h
+index 02f94ce..ea232c0 100644
+--- a/native/third_party/Project_CTR/makerom/src/pki/dev_legacy.h
++++ b/native/third_party/Project_CTR/makerom/src/pki/dev_legacy.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include "cia3ds_keys.h" /* the key table, supplied at run time (README "Keys") */
+ #include "rsa_key.h"
+ 
+ // AES Keys
+diff --git a/native/third_party/Project_CTR/makerom/src/pki/prod.h b/native/third_party/Project_CTR/makerom/src/pki/prod.h
+index 33776e9..653fe30 100644
+--- a/native/third_party/Project_CTR/makerom/src/pki/prod.h
++++ b/native/third_party/Project_CTR/makerom/src/pki/prod.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include "cia3ds_keys.h" /* the key table, supplied at run time (README "Keys") */
+ 
+ #ifdef PKI_LEGACY
+ #include "pki/prod_legacy.h"
+diff --git a/native/third_party/Project_CTR/makerom/src/pki/prod_legacy.h b/native/third_party/Project_CTR/makerom/src/pki/prod_legacy.h
+index ec33135..bb7d095 100644
+--- a/native/third_party/Project_CTR/makerom/src/pki/prod_legacy.h
++++ b/native/third_party/Project_CTR/makerom/src/pki/prod_legacy.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include "cia3ds_keys.h" /* the key table, supplied at run time (README "Keys") */
+ 
+ // AES Keys
+ #define rvl_common_etd_key_ppki ((const unsigned char (*)[16])cia3ds_key(117))

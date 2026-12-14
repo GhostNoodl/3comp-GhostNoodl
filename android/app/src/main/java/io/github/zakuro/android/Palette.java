@@ -19,10 +19,11 @@ final class Palette {
 
     Palette(Context c) {
         context = c;
-        if (Exalt.is(c)) { // ExaltDS: always dark, Chrom's navy with the Exalt's gold
-            dark = true;
-            background = 0xff0b1022; surface = 0xff131b36; raised = 0xff1a2446; ink = 0xfff3f5fb; muted = 0xffafb9d6;
-            accent = 0xffe2b455; onAccent = 0xff1a1405; soft = 0xff3a3420; border = 0xff2c3966; ring = 0xfff5d58c; danger = 0xffff8a94;
+        if (Exalt.is(c)) { // ExaltDS: the front end's look (Glass.Look), dark or light as its setting says
+            Glass.Look look = Glass.look(c);
+            dark = look.dark;
+            background = look.groundBottom; surface = look.surface(); raised = look.raised(); ink = look.ink; muted = look.muted;
+            accent = look.cursor; onAccent = look.onAccent(); soft = look.soft(); border = look.border(); ring = look.ink; danger = look.danger();
             return;
         }
         dark = (c.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
@@ -78,19 +79,98 @@ final class Palette {
         return s;
     }
 
+    /** Holding A while moving focus must never confirm the new button or list item. */
+    static final class Press {
+        private View down;
+        private int item;
+        boolean released(Dialog dialog, KeyEvent e) {
+            View focus = dialog.getCurrentFocus();
+            int at = focus instanceof ListView ? ((ListView) focus).getSelectedItemPosition() : -1;
+            if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) { down = focus; item = at; }
+            if (e.getAction() != KeyEvent.ACTION_UP) return false;
+            View pressed = down; down = null;
+            return !e.isCanceled() && focus != null && focus == pressed && focus.isEnabled() && item == at;
+        }
+    }
+
+    static void focusCancel(AlertDialog dialog) {
+        Button cancel = dialog.getButton(DialogInterface.BUTTON_NEGATIVE);
+        cancel.setFocusableInTouchMode(true);
+        cancel.post(cancel::requestFocus);
+    }
+
+    static void confirmKeys(AlertDialog dialog) {
+        focusCancel(dialog);
+        Press a = new Press();
+        dialog.setOnKeyListener((d, code, e) -> {
+            if (code == KeyEvent.KEYCODE_BUTTON_B) {
+                if (e.getAction() == KeyEvent.ACTION_UP && !e.isCanceled()) d.cancel();
+                return true;
+            }
+            if (code != KeyEvent.KEYCODE_BUTTON_A) return false;
+            if (a.released(dialog, e)) dialog.getCurrentFocus().performClick();
+            return true;
+        });
+    }
+
+    static AlertDialog.Builder question(Context c, boolean destructive) {
+        Palette p = new Palette(c);
+        return new AlertDialog.Builder(c, p.dialogTheme()) {
+            @Override public AlertDialog create() {
+                AlertDialog d = super.create();
+                d.setOnShowListener(ignored -> p.dialog(d, destructive));
+                return d;
+            }
+        };
+    }
+
     /** Styles a shown-or-about-to-show AlertDialog: window card, dim, buttons. Call from its OnShowListener. */
     void dialog(AlertDialog d, boolean destructive) {
-        d.getWindow().setBackgroundDrawable(shape(raised, border, 1, 20));
+        Context c = d.getContext();
+        Glass.Look look = Exalt.is(c) ? Glass.look(c) : null;
+        if (look == null) d.getWindow().setBackgroundDrawable(shape(raised, border, 1, 20));
+        else {
+            GradientDrawable card = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{look.panelTop(), look.panelBottom()});
+            card.setCornerRadius(Glass.dp(c, Glass.PANEL_RADIUS));
+            card.setStroke(Math.max(1, Glass.dp(c, 1)), look.edge);
+            d.getWindow().setBackgroundDrawable(card);
+        }
         d.getWindow().setDimAmount(dark ? .6f : .45f);
         int[] which = {DialogInterface.BUTTON_POSITIVE, DialogInterface.BUTTON_NEGATIVE, DialogInterface.BUTTON_NEUTRAL};
         for (int w : which) {
             Button b = d.getButton(w);
             if (b == null) continue;
             b.setAllCaps(false);
-            b.setBackground(button(TEXT));
-            b.setTextColor(label(w == DialogInterface.BUTTON_POSITIVE && destructive ? danger : accent));
-            b.setMinHeight(dp(58));
+            boolean warn = w == DialogInterface.BUTTON_POSITIVE && destructive;
+            if (look == null) {
+                b.setBackground(button(TEXT));
+                b.setTextColor(label(warn ? danger : accent));
+            } else {
+                b.setBackground(Glass.control(c, look, Glass.CHIP_RADIUS, false));
+                b.setTextColor(new ColorStateList(new int[][]{{-android.R.attr.state_enabled}, {}},
+                        new int[]{look.muted, warn ? look.danger() : look.ink}));
+            }
+            b.setMinHeight(Glass.dp(c, 58));
         }
+        if (look == null) return;
+        View decor = d.getWindow().getDecorView();
+        Glass.useFont(decor);
+        TextView message = d.findViewById(android.R.id.message);
+        if (message != null) message.setTextColor(look.ink);
+        ListView list = d.getListView();
+        if (list != null) {
+            list.setSelector(Glass.accent(c, look, Glass.CHIP_RADIUS, 2f));
+            // AlertDialog inflates choice labels lazily as the list scrolls.
+            list.setOnHierarchyChangeListener(new ViewGroup.OnHierarchyChangeListener() {
+                @Override public void onChildViewAdded(View parent, View child) {
+                    Glass.useFont(child);
+                    if (child instanceof TextView) ((TextView) child).setTextColor(look.ink);
+                    if (child instanceof CheckedTextView) ((CheckedTextView) child).setCheckMarkTintList(ColorStateList.valueOf(look.cursor));
+                }
+                @Override public void onChildViewRemoved(View parent, View child) { }
+            });
+        }
+        Glass.open(decor, false);
     }
 
     /** "A Play · Y Settings" -> glyph chips. Splits on " · ", the first word of each part is the glyph. */
@@ -102,7 +182,7 @@ final class Palette {
             TextView glyph = new TextView(context);
             glyph.setText(p[0]); glyph.setTextSize(12); glyph.setTypeface(null, Typeface.BOLD); glyph.setGravity(Gravity.CENTER);
             glyph.setTextColor(surface); glyph.setBackground(shape(ink, 0, 0, 11)); glyph.setPadding(dp(6), 0, dp(6), 0);
-            LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(22));
+            LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, Math.max(dp(22), glyph.getLineHeight() + dp(4)));
             gp.setMargins(0, 0, dp(6), 0);
             chips.addView(glyph, gp);
             TextView text = new TextView(context);

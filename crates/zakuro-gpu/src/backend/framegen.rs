@@ -294,6 +294,7 @@ impl FrameGen {
                     bounds: [0.5 / w, 0.5 / h, 1.0 - 0.5 / w, 1.0 - 0.5 / h],
                     rect: [0, 0, self.width, self.height],
                     batch: 0,
+                    transposed: false,
                 },
                 // a repeat of the last picture is no new one
                 generated && popped.is_some(),

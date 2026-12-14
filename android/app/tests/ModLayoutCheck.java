@@ -17,8 +17,16 @@ public final class ModLayoutCheck {
         Files.write(f.toPath(), text.getBytes());
     }
 
+    /** Awakening's US and EU cart codes, the region each runs as; ORAS's ends in A, as worldwide carts do. */
+    private static final Map<String, String> PRODUCT = new HashMap<>();
+    static { PRODUCT.put(US, "CTR-P-AFEE"); PRODUCT.put(EU, "CTR-P-AFEP"); }
+
     private static ModLayout.Result detect(File folder, String id) throws IOException {
-        return ModLayout.detect(new FolderSource(), new ImportPlan.Entry(folder.getPath(), folder.getName(), true, -1), "Pack", id);
+        return detect(folder, id, PRODUCT.get(id));
+    }
+
+    private static ModLayout.Result detect(File folder, String id, String product) throws IOException {
+        return ModLayout.detect(new FolderSource(), new ImportPlan.Entry(folder.getPath(), folder.getName(), true, -1), "Pack", id, product);
     }
 
     private static Set<String> files(ModLayout.Layer layer) {
@@ -33,6 +41,60 @@ public final class ModLayoutCheck {
     }
 
     private static String names(ModLayout.Result r) { List<String> n = new ArrayList<>(); for (ModLayout.Layer l : r.layers) n.add(l.name); return n.toString(); }
+
+    private static void stageDirtyLayers(File base) throws Exception {
+        File layers = new File(base, "dirty-layers"), target = new File(base, "dirty-target");
+        file(layers, "First/code/code.bin", "first");
+        file(layers, "Second/code/code.bin", "second");
+        file(layers, "Second/romfs/second.bin", "changed");
+        try {
+            Exalt.stageLayers(layers, Arrays.asList(new Exalt.Layer("First", true), new Exalt.Layer("Second", true)), target, true);
+            throw new AssertionError("conflicting code replacements were staged");
+        } catch (IOException expected) {
+            check(expected.getMessage().contains("both replace"), expected.getMessage());
+        }
+        check(Exalt.layersDirty(layers), "staging failure leaves a marker on disk");
+        Exalt.stageLayers(layers, Collections.singletonList(new Exalt.Layer("Second", true)), target, true);
+        check(new File(target, "romfs/second.bin").isFile(), "the chosen layer is staged");
+        check(!Exalt.layersDirty(layers), "successful staging clears the marker");
+    }
+
+    private static void movieReplacement(File base) throws Exception {
+        long mb = 1L << 20;
+        Exalt.checkMovieEncodeSpace(1536 * mb, 0, true);
+        Exalt.checkMovieEncodeSpace(1280 * mb, 512 * mb, false);
+        long[][] tooSmall = {{1536 * mb - 1, 0}, {1280 * mb - 1, 512 * mb}, {1280 * mb, 512 * mb - 1}};
+        for (long[] free : tooSmall) {
+            try {
+                Exalt.checkMovieEncodeSpace(free[0], free[1], free[1] == 0);
+                throw new AssertionError("insufficient encode space was accepted");
+            } catch (IOException expected) {
+                check(expected.getMessage().contains(free[0] == 1280 * mb ? "app storage" : "destination"), expected.getMessage());
+            }
+        }
+
+        File parent = new File(base, "movie-replacement");
+        File live = new File(parent, "movies"), parked = new File(parent, "movies.exalt-old");
+        File stage = new File(parent, "movies.exalt-new");
+        file(live, "movies.json", "old");
+        file(stage, "movies.json", "new");
+
+        Files.move(live.toPath(), parked.toPath());
+        Exalt.recoverMovies(parent);
+        check(Files.readString(new File(live, "movies.json").toPath()).equals("old"), "restored the parked set");
+
+        Files.move(live.toPath(), parked.toPath());
+        Files.move(stage.toPath(), live.toPath());
+        Exalt.recoverMovies(parent);
+        Exalt.recoverMovies(parent);
+        check(!parked.exists() && Files.readString(new File(live, "movies.json").toPath()).equals("new"),
+                "kept the promoted set and removed the parked one");
+
+        file(stage, "movies.json", "replacement");
+        Exalt.replaceMovies(parent, stage);
+        check(!stage.exists() && !parked.exists() && Files.readString(new File(live, "movies.json").toPath()).equals("replacement"),
+                "normal import promoted the replacement and removed the previous set");
+    }
 
     /** A mod's (or HD movies') files are copied only when their sizes fit the free space, and no file may give more than its size. */
     private static void copyBudget(File base) throws Exception {
@@ -120,8 +182,51 @@ public final class ModLayoutCheck {
         return new Exalt.Copy(new ImportPlan.Entry(path, new File(path).getName(), false, size), to);
     }
 
+    /** The paths of the files under dir, / separated, and the text of each. */
+    private static Map<String, String> tree(File dir) throws IOException {
+        Map<String, String> out = new TreeMap<>();
+        if (!dir.exists()) return out;
+        try (java.util.stream.Stream<java.nio.file.Path> walk = Files.walk(dir.toPath())) {
+            for (java.nio.file.Path p : (Iterable<java.nio.file.Path>) walk::iterator)
+                if (Files.isRegularFile(p)) out.put(dir.toPath().relativize(p).toString().replace('\\', '/'), new String(Files.readAllBytes(p)));
+        }
+        return out;
+    }
+
+    /**
+     * Apply swaps the mods folder all or nothing: two layers replacing the game's code.bin are refused before anything
+     * changes, so the runtime never sees half of a set of mods (which it can't tell from a whole one).
+     */
+    private static void stageAllOrNothing(File base) throws Exception {
+        File layers = new File(base, "stage-layers"), mods = new File(base, "stage-mods");
+        file(layers, "A/romfs/a.bin", "a"); file(layers, "A/code/code.bin", "code A"); file(layers, "A/textures/t.png", "t");
+        file(layers, "B/romfs/b.bin", "b"); file(layers, "B/ips/x.ips", "x"); file(layers, "B/code/code.ips", "ci");
+        file(layers, "C/romfs/c.bin", "c"); file(layers, "C/code/code.bin", "code C");
+        file(mods, "romfs/old.bin", "old"); file(mods, "ips/old.ips", "old"); file(mods, "code.bin", "old code"); file(mods, "textures/pack.png", "p");
+        Exalt.Layer a = new Exalt.Layer("A", true), b = new Exalt.Layer("B", true), c = new Exalt.Layer("C", true);
+
+        Exalt.stage(layers, Arrays.asList(a, b, new Exalt.Layer("C", false)), mods, true);
+        Map<String, String> applied = tree(mods);
+        Map<String, String> expected = new TreeMap<>();
+        expected.put("romfs/a.bin", "a"); expected.put("romfs/b.bin", "b"); expected.put("code.bin", "code A");
+        expected.put("ips/02-B-x.ips", "x"); expected.put("ips/02-B-code.ips", "ci");
+        expected.put("textures/pack.png", "p"); expected.put("textures/" + Exalt.LAYER_TEXTURES + "/A/t.png", "t");
+        check(applied.equals(expected), "applied: " + applied);
+
+        try { Exalt.stage(layers, Arrays.asList(a, b, c), mods, true); throw new AssertionError("two code.bin layers were applied"); }
+        catch (IOException expected2) { check(expected2.getMessage().contains("both replace"), expected2.getMessage()); }
+        check(tree(mods).equals(applied), "a refused Apply changed the mods folder: " + tree(mods));
+        String[] left = mods.list((dir, name) -> name.endsWith(".exalt-new") || name.endsWith(".exalt-old"));
+        check(left != null && left.length == 0, "staging left behind: " + Arrays.toString(left));
+
+        Exalt.stage(layers, Collections.emptyList(), mods, true);
+        Map<String, String> none = new TreeMap<>(); none.put("textures/pack.png", "p");
+        check(tree(mods).equals(none), "no layers on leaves the pack alone: " + tree(mods));
+    }
+
     public static void main(String[] args) throws Exception {
         File base = Files.createTempDirectory("modlayout").toFile();
+        stageAllOrNothing(base);
 
         // the 3DSFE mod loader's SD layout, several games in one archive
         File qol = new File(base, "qol/mods");
@@ -151,8 +256,20 @@ public final class ModLayoutCheck {
         for (ModLayout.Item item : r.layers.get(0).files) if (item.destination.equals("code/code.ips")) check(item.source.name.equals("EU.ips"), "the EU patch for the EU game");
         File naOnly = new File(base, "na_only");
         file(naOnly, "romfs/a.bin", "a"); file(naOnly, "code patches/NA.ips", "na");
-        r = detect(naOnly, EU);
-        check(!files(r.layers.get(0)).contains("code/code.ips") && r.notes.toString().contains("region"), "no patch for another region: " + r.notes);
+        // a mod without this region's code patch is refused: its files alone would be half the mod
+        try { detect(naOnly, EU); throw new AssertionError("a mod without the EU code patch was accepted for the EU game"); }
+        catch (IOException expected) { check(expected.getMessage().contains("(EU)"), expected.getMessage()); }
+        // a worldwide cart (code ending in A, ORAS) runs as a US console's game, as the runtime tells it (cfg.rs)
+        r = detect(uga, "000400000011C400", "CTR-P-ECRA");
+        for (ModLayout.Item item : r.layers.get(0).files) if (item.destination.equals("code/code.ips")) check(item.source.name.equals("NA.ips"), "ORAS takes the NA patch, not " + item.source.name);
+        check(files(r.layers.get(0)).contains("code/code.ips"), "ORAS gets a code patch");
+        // a region not known is never guessed; a patch named for the title id needs no region
+        try { detect(uga, "0004000000ABCD00", null); throw new AssertionError("a region patch was guessed for an unknown region"); }
+        catch (IOException expected) { check(expected.getMessage().contains("region"), expected.getMessage()); }
+        File byId = new File(base, "by_id");
+        file(byId, "romfs/a.bin", "a"); file(byId, "code patches/0004000000ABCD00.ips", "id"); file(byId, "code patches/JP.ips", "jp");
+        r = detect(byId, "0004000000ABCD00", null);
+        for (ModLayout.Item item : r.layers.get(0).files) if (item.destination.equals("code/code.ips")) check(item.source.name.startsWith("0004"), "the title id's patch, not " + item.source.name);
 
         // Luma's own folder, the code patch in exefs, under luma/titles/<id>
         File luma = new File(base, "luma_pack");
@@ -173,6 +290,8 @@ public final class ModLayoutCheck {
         check(detect(pack, US) == null, "a texture pack is not a mod");
 
         copyBudget(base);
+        stageDirtyLayers(base);
+        movieReplacement(base);
         movieIndex(base);
         System.out.println("ModLayoutCheck passed");
     }

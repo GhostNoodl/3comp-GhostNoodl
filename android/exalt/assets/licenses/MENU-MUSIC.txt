@@ -1,0 +1,10 @@
+3comp's menu music and sounds
+
+Background music (the game picker): "Poseidon's Realm" and "New Morning, New Sun" from the Free Game Menu Music
+Pack by VOiD1 Gaming (www.void1gaming.com), used under its Game Asset License: all rights reserved by VOiD1
+Gaming. The tracks are bundled inside the app for its own use, converted to FLAC without any change to the audio.
+The app cannot save or export them. The converted files are kept in the project's source repository only so the
+app can be built; they are not offered or licensed as a download in their own right.
+
+Picker sounds (ui_click, ui_back_cxl, splash, sel_settings, hover, change_page): supplied by the project owner as
+free to use without credit, converted to FLAC with the silence MP3 adds around them removed.

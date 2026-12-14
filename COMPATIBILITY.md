@@ -17,6 +17,7 @@ Games tested in Zakuro so far, as of v0.2.32. Recompiled means the game was test
 | Pokémon Omega Ruby | 000400000011C400 | USA | Playable | Yes | |
 | Pokémon Alpha Sapphire | 000400000011C500 | USA | Playable | Yes | |
 | Pokémon Sun | 0004000000164800 | USA | Playable | Yes | |
+| Pokémon Moon | 0004000000175E00 | USA | Playable | Yes | Tested in 3comp |
 | Pokémon Ultra Sun | 00040000001B5000 | USA | Playable | Yes | |
 | Pokémon Ultra Moon | 00040000001B5100 | USA | Playable | Yes | |
 | Super Mario 3D Land | 0004000000054000 | USA | Playable | Yes | Runs at 30 fps, as on the console |
@@ -36,6 +37,9 @@ Games tested in Zakuro so far, as of v0.2.32. Recompiled means the game was test
 | Yo-kai Watch | 0004000000167800 | EUR | Playable | Yes | Needs v0.2.7 or newer |
 | Yo-kai Watch 2: Psychic Specters | 00040000001B2900 | EUR | Playable | Yes | |
 | Yo-kai Watch 3 | 00040000001D6800 | EUR | Playable | Yes | |
+| Fire Emblem Awakening | 00040000000A0500 | USA | Playable | Yes | Tested in 3comp |
+| Fire Emblem Awakening | 000400000009F100 | EUR | Playable | Yes | Tested in 3comp |
+| Fire Emblem Echoes: Shadows of Valentia | 00040000001B4000 | USA | Playable | Yes | Tested in 3comp |
 | Fire Emblem Fates: Special Edition | 0004000000179800 | USA | Playable | Yes | |
 | Bloodstained: Curse of the Moon | 00040000001D3A00 | JPN | Playable | Yes | Needs v0.2.10 or newer, it crashed while loading and ran slow at 4x before |
 | Bravely Second: End Layer | 000400000017BB00 | EUR | Playable | Yes | |

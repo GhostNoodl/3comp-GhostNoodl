@@ -8,7 +8,7 @@ macro_rules! choice {
         impl Default for $name { fn default() -> Self { Self::$default } }
     };
 }
-choice!(Layout, Stacked, Stacked, SideBySide, TopOnly, BottomOnly, LargeTop);
+choice!(Layout, Stacked, Stacked, SideBySide, TopOnly, BottomOnly, LargeTop, OneScreen);
 choice!(Filter, Smooth, Smooth, Sharp, Pixels);
 choice!(ButtonMapping, Nintendo, Nintendo, Xbox);
 choice!(LeftStick, CirclePad, CirclePad, Dpad);
@@ -17,6 +17,8 @@ choice!(ShaderMode, Auto, Auto, Gpu, Cpu);
 choice!(ShaderExecution, Compiled, Compiled, Interpreted);
 choice!(ShaderCompilation, Async, Async, Wait);
 choice!(TiltButton, L3, Always, L1, L2, R1, R2, L3, R3);
+// Toggle: each press steps the speed up or down a level. Hold: fast forward at the top speed while held.
+choice!(FastForwardMode, Toggle, Toggle, Hold);
 
 impl TiltButton {
     pub fn keycode(self) -> Option<i32> {
@@ -50,7 +52,8 @@ choice!(
     Interlaced
 );
 choice!(
-    Binding, None, None, A, B, X, Y, L, R, Zl, Zr, Start, Select, Up, Down, Left, Right, MotionGate, FastForward
+    Binding, None, None, A, B, X, Y, L, R, Zl, Zr, Start, Select, Up, Down, Left, Right, MotionGate, FastForward, FastForwardDown,
+    TouchScreen, QuickSave, QuickLoad
 );
 
 impl Binding {
@@ -70,10 +73,33 @@ impl Binding {
             Self::Y => 2048,
             Self::Zl => 1 << 14,
             Self::Zr => 1 << 15,
-            Self::None | Self::MotionGate | Self::FastForward => 0,
+            Self::None
+            | Self::MotionGate
+            | Self::FastForward
+            | Self::FastForwardDown
+            | Self::TouchScreen
+            | Self::QuickSave
+            | Self::QuickLoad => 0,
         }
     }
+    /// Does something once per press (the control cannot be held down), so a held key's auto-repeat must not count.
+    pub fn is_press_once(self) -> bool {
+        matches!(self, Self::TouchScreen | Self::QuickSave | Self::QuickLoad)
+    }
+    /// A control of the emulator's own rather than the 3DS's: it never works as the stick-motion gate.
+    pub fn is_emulator_control(self) -> bool {
+        matches!(
+            self,
+            Self::FastForward | Self::FastForwardDown | Self::TouchScreen | Self::QuickSave | Self::QuickLoad
+        )
+    }
 }
+
+/// The fast-forward levels a player can choose as the top one, as multiples of the game's speed (level 1 is off).
+pub const FAST_FORWARD_LEVELS: std::ops::RangeInclusive<i32> = 2..=3;
+/// The on-screen fast-forward button, as a key of `VirtualInput` (TouchControls.FAST_FORWARD_KEY): above every
+/// Android keycode, so no controller sends it.
+pub const TOUCH_FAST_FORWARD_KEY: i32 = 1024;
 
 /// Stable Intent `advanced` JSON contract, shared with the Java settings editor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -98,6 +124,8 @@ pub struct Advanced {
     pub depth_blits: bool,
     pub float_depth: bool,
     pub static_blend: bool,
+    /// The bottom screen drawn at half the resolution at 2x and 4x, see zakuro_gpu::bottom_scale.
+    pub half_res_bottom: bool,
     pub motion_enabled: bool,
     pub gyro_sensitivity: f32,
     pub gyro_invert_x: bool,
@@ -126,6 +154,9 @@ pub struct Advanced {
     /// ExaltDS, Fire Emblem Awakening: every SpotPass bonus in the Bonus Box (exalt-mods'
     /// bonus_box.c asks for it through `zakuro_bonus_box`).
     pub bonus_box: bool,
+    /// Gen 7 Pokemon: Start skips a cutscene the game's sequence player is playing (oras-mods'
+    /// overrides-gen7-skip, which reads `GEN7_START_SKIP`).
+    pub skip_cutscenes: bool,
     /// ExaltDS's device HUD (time, battery, network) in a bar on the second display's bottom screen. The bar is Java's;
     /// here it makes room: the bottom screen sits at the bottom of that display (see `dock_bottom`).
     pub device_hud: bool,
@@ -133,11 +164,21 @@ pub struct Advanced {
     /// screen is drawn at the bottom of the space it is given and what is left over is at the top, for the bar.
     #[serde(skip)]
     pub dock_bottom: bool,
+    /// ExaltDS on a phone: the layout for a landscape window, then for a portrait one; the runtime follows the window as
+    /// the phone turns (`geometry::follow_window`), and a portrait window has the screens at its top (`dock_top`), so
+    /// the touch controls have the space under them in one piece. Game.java adds it to the launch settings.
+    pub phone_layouts: Option<[Layout; 2]>,
+    /// Not a setting: what the one-screen layout shows now, as the runtime follows a Gen 6 Pokemon game's scene
+    /// (oras_mods::one_screen). None: the top screen, and the bottom one over it while `swap_screens` is set.
+    #[serde(skip)]
+    pub one_screen_shows: Option<zakuro_gpu::ScreenLayout>,
     pub skip_idle_loops: bool,
     #[serde(alias = "recompiled")]
     pub aot: bool,
     pub speed_limit: i32,
-    pub fast_forward_speed: i32,
+    /// The top fast-forward level, as a multiple of the game's speed: `FAST_FORWARD_LEVELS`.
+    pub fast_forward_max: i32,
+    pub fast_forward_mode: FastForwardMode,
     pub frame_cap: i32,
     pub slider_3d: f32,
     pub stereo: StereoMode,
@@ -205,6 +246,7 @@ impl Default for Advanced {
             depth_blits: true,
             float_depth: false,
             static_blend: false,
+            half_res_bottom: false,
             motion_enabled: true,
             gyro_sensitivity: 1.0,
             gyro_invert_x: false,
@@ -229,12 +271,16 @@ impl Default for Advanced {
             language: 1,
             new_3ds: false,
             bonus_box: true,
+            skip_cutscenes: false,
             device_hud: false,
             dock_bottom: false,
+            phone_layouts: None,
+            one_screen_shows: None,
             skip_idle_loops: true,
             aot: true,
             speed_limit: 100,
-            fast_forward_speed: 150,
+            fast_forward_max: *FAST_FORWARD_LEVELS.end(),
+            fast_forward_mode: FastForwardMode::Toggle,
             frame_cap: 60,
             slider_3d: 0.0,
             stereo: StereoMode::Off,
@@ -326,7 +372,7 @@ impl Advanced {
         self.region = self.region.clamp(-1, 6);
         self.language = self.language.clamp(0, 11);
         self.speed_limit = self.speed_limit.clamp(0, 400);
-        self.fast_forward_speed = self.fast_forward_speed.clamp(0, 400);
+        self.fast_forward_max = self.fast_forward_max.clamp(*FAST_FORWARD_LEVELS.start(), *FAST_FORWARD_LEVELS.end());
         self.frame_cap = self.frame_cap.clamp(0, 240);
         self.enhancements.truncate(64);
         self.enhancements
@@ -346,8 +392,12 @@ impl Advanced {
             100 => Y,
             102 => L,
             103 => R,
-            104 => Zl,
-            105 => Zr,
+            104 if self.trigger_has_another_job(code) => Zl,
+            105 if self.trigger_has_another_job(code) => Zr,
+            // one screen: the left trigger shows or hides the bottom screen (Swap), and the right one goes round
+            104 if self.layout == Layout::OneScreen => TouchScreen,
+            104 => FastForwardDown,
+            105 => FastForward,
             106 => MotionGate,
             108 => Start,
             109 => Select,
@@ -368,6 +418,30 @@ impl Advanced {
         } else {
             binding
         })
+    }
+    /// Whether a key event is the auto-repeat of a held key bound to a press-once control. The pause a quick save
+    /// causes forgets held keys, so without this a held key's next repeat would press again and save again.
+    pub fn ignores_repeat(&self, code: i32, repeat_count: i32) -> bool {
+        repeat_count > 0 && self.binding(code).is_some_and(Binding::is_press_once)
+    }
+    /// Whether a control steps fast forward down. With none, the speed-up control goes round from the top level back
+    /// to off, as the on-screen button does.
+    pub fn steps_fast_forward_down(&self) -> bool {
+        const L2: i32 = 104;
+        self.binding(L2) == Some(Binding::FastForwardDown)
+            || self.controller_bindings.values().any(|binding| *binding == Binding::FastForwardDown)
+    }
+    /// The triggers step fast forward by default. One that another setting already uses stays the 3DS's own ZL or
+    /// ZR: the stick-motion gate, and ZR as the click of the right stick's cursor.
+    fn trigger_has_another_job(&self, code: i32) -> bool {
+        const R2: i32 = 105;
+        (self.stick_motion && self.stick_motion_gate && self.tilt_button.keycode() == Some(code))
+            || (code == R2 && self.right_stick == RightStick::Cursor)
+    }
+    /// The emulation speed in percent at a fast-forward level: a level is a multiple of the game's own speed, and
+    /// level 1 (off) is the player's speed limit.
+    pub fn speed_at(&self, fast_forward_level: i32) -> i32 {
+        if fast_forward_level > 1 { fast_forward_level * 100 } else { self.speed_limit }
     }
     pub fn emulation_interval(&self, base: std::time::Duration) -> std::time::Duration {
         if self.speed_limit == 0 {
@@ -401,6 +475,12 @@ impl Advanced {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_half_res_bottom_screen_is_off_unless_turned_on() {
+        assert!(!Advanced::default().half_res_bottom);
+        assert!(!Advanced::parse("{}").unwrap().half_res_bottom);
+        assert!(Advanced::parse(r#"{"half_res_bottom":true}"#).unwrap().half_res_bottom);
+    }
     #[test]
     fn upstream_renderer_controls_use_supported_options_and_reset_to_defaults() {
         let defaults = Advanced::default().renderer_options();
@@ -472,9 +552,14 @@ mod tests {
     }
     #[test]
     fn speed_limit_defaults_clamps_and_scales_emulation_only() {
-        assert_eq!(Advanced::parse("{}").unwrap().fast_forward_speed,150);
-        assert_eq!(Advanced::parse(r#"{"fast_forward_speed":999}"#).unwrap().fast_forward_speed,400);
-        assert_eq!(Advanced::parse(r#"{"fast_forward_speed":-1}"#).unwrap().fast_forward_speed,0);
+        let defaults = Advanced::parse("{}").unwrap();
+        assert_eq!((defaults.fast_forward_max, defaults.fast_forward_mode), (3, FastForwardMode::Toggle));
+        assert_eq!(Advanced::parse(r#"{"fast_forward_max":9}"#).unwrap().fast_forward_max, 3);
+        assert_eq!(Advanced::parse(r#"{"fast_forward_max":0,"fast_forward_mode":"hold"}"#).unwrap().fast_forward_max, 2);
+        assert_eq!((defaults.speed_at(1), defaults.speed_at(2), defaults.speed_at(3)), (100, 200, 300));
+        assert_eq!(Advanced::parse(r#"{"speed_limit":150}"#).unwrap().speed_at(1), 150);
+        // a setting saved by an older build is ignored, not an error
+        assert!(Advanced::parse(r#"{"fast_forward_speed":150}"#).is_ok());
         let base = std::time::Duration::from_millis(20);
         assert_eq!(Advanced::parse("{}").unwrap().speed_limit, 100);
         assert_eq!(Advanced::default().emulation_interval(base), base);

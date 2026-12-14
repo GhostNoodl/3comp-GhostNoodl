@@ -1,7 +1,7 @@
-//! The pictures EmblemDS's game picker shows on the top screen while a game is pointed at, read from the
-//! player's own game file when the game is set up: a backdrop (a painted scene or the world map, which the
-//! picker blurs behind its glass) and the game's title logo. Nothing of any game is shipped with the app; the
-//! picker keeps the results in its own files.
+//! What the game picker shows of a game beside its HOME Menu banner, read from the player's own game file when
+//! the game is set up: the game's title logo and its HOME Menu details. (The picker's background is its own
+//! wallpaper, never a game's picture.) Nothing of any game is shipped with the app; the picker keeps the results
+//! in its own files.
 //!
 //! The games keep these as textures in two containers: CTPK (Awakening's ui and chapter pictures) and BCH
 //! (Echoes' and Fates' ui materials; Fates' title screen effects keep theirs in an ARC). Each result is `w`
@@ -231,58 +231,13 @@ impl Picture {
         Some(Picture { width: (x1 - x0) as u32, height: (y1 - y0) as u32, rgba })
     }
 
-    /// The picture at half its size and blurred (three passes of a box blur, about a Gaussian), for the
-    /// backdrop behind the picker's glass. Done once, here, so the picker never blurs while it draws.
-    pub fn blurred(&self, radius: usize) -> Picture {
-        let (w, h) = ((self.width / 2).max(1) as usize, (self.height / 2).max(1) as usize);
-        let src_w = self.width as usize;
-        let mut pixels = vec![[0u32; 4]; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                let mut sum = [0u32; 4];
-                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                    let at = ((2 * y + dy).min(self.height as usize - 1) * src_w + (2 * x + dx).min(src_w - 1)) * 4;
-                    for c in 0..4 { sum[c] += self.rgba[at + c] as u32; }
-                }
-                pixels[y * w + x] = sum.map(|s| s / 4);
-            }
-        }
-        for _ in 0..3 {
-            pixels = box_pass(&pixels, w, h, radius, true);
-            pixels = box_pass(&pixels, w, h, radius, false);
-        }
-        Picture { width: w as u32, height: h as u32, rgba: pixels.iter().flat_map(|p| p.map(|c| c as u8)).collect() }
-    }
-
     /// `w`, `h`, then the RGBA bytes: what the picker reads.
     pub fn bytes(&self) -> Vec<u8> { crate::cart_art::picture(self.width, self.height, &self.rgba) }
 }
 
-/// One pass of a box blur along rows (across) or columns, the edges held.
-fn box_pass(pixels: &[[u32; 4]], w: usize, h: usize, radius: usize, across: bool) -> Vec<[u32; 4]> {
-    let (lines, length) = if across { (h, w) } else { (w, h) };
-    let at = |line: usize, i: usize| if across { line * w + i } else { i * w + line };
-    let span = 2 * radius as u32 + 1;
-    let mut out = vec![[0u32; 4]; pixels.len()];
-    for line in 0..lines {
-        let mut sum = [0u32; 4];
-        for i in 0..=2 * radius {
-            let p = pixels[at(line, i.saturating_sub(radius).min(length - 1))];
-            for c in 0..4 { sum[c] += p[c]; }
-        }
-        for i in 0..length {
-            out[at(line, i)] = sum.map(|s| s / span);
-            let leaving = pixels[at(line, i.saturating_sub(radius))];
-            let entering = pixels[at(line, (i + radius + 1).min(length - 1))];
-            for c in 0..4 { sum[c] = sum[c] + entering[c] - leaving[c]; }
-        }
-    }
-    out
-}
-
 /// Alpha below this is background when trimming a logo.
 const VISIBLE: u8 = 16;
-/// The 3DS's top screen, which the backdrops are painted for.
+/// The 3DS's top screen, which the title screens are painted for.
 const SCREEN: (u32, u32) = (400, 240);
 
 /// Where a game keeps a picture: a file of its RomFS and the texture in it (a CTPK texture's name, or a BCH
@@ -292,32 +247,23 @@ struct Source {
     texture: &'static str,
 }
 
-/// What the picker shows for a game: its backdrop, and its logo (None: the title screen's picture
-/// "titleUpper", cut to the wordmark, as Logo does).
+/// Where a game keeps its logo (None: the title screen's picture "titleUpper", cut to the wordmark, as Logo does).
 struct Art {
-    backdrop: Source,
     logo: Option<Source>,
 }
 
-/// The pictures of each game EmblemDS plays (EmblemGames.java), by title ID. The US releases only, which are
+/// The logo of each game EmblemDS plays (EmblemGames.java), by title ID. The US releases only, which are
 /// the only ones setup accepts.
 fn art(program_id: u64) -> Option<Art> {
     Some(match program_id {
-        // Awakening (USA, EUR): the Exalt's crest on parchment behind its chapter titles; the title screen's wordmark
-        exalt_mods::USA | exalt_mods::EUR => Art { backdrop: Source { file: "chapter/bg/part1.ctpk.lz", texture: "story_009" }, logo: None },
-        // Echoes: the title screen (the crest on crimson cloth) and its logo, from the title's material in
-        // the North American English folder (the one outside it has the Japanese subtitle)
-        0x0004_0000_001B_4000 => Art {
-            backdrop: Source { file: "ui/mat/@NOA_EN/Title.bch.lz", texture: "10000" },
-            logo: Some(Source { file: "ui/mat/@NOA_EN/Title.bch.lz", texture: "20800" }),
-        },
-        // Fates: the opening's dragon scroll; the title screen's "Fire Emblem Fates" (white lettering with
-        // alpha, the one with no path under it), which HD texture packs redraw. ui/TitleLogo.bch's black on
-        // white card isn't what packs redraw.
-        0x0004_0000_0017_9800 => Art {
-            backdrop: Source { file: "ui/OP.bch.lz", texture: "0" },
-            logo: Some(Source { file: "effect/Tlp_Title_AB.arc.lz", texture: "8e580" }),
-        },
+        // Awakening (USA, EUR): the title screen's wordmark
+        exalt_mods::USA | exalt_mods::EUR => Art { logo: None },
+        // Echoes: the title screen's logo, from the title's material in the North American English folder (the
+        // one outside it has the Japanese subtitle)
+        0x0004_0000_001B_4000 => Art { logo: Some(Source { file: "ui/mat/@NOA_EN/Title.bch.lz", texture: "20800" }) },
+        // Fates: the title screen's "Fire Emblem Fates" (white lettering with alpha, the one with no path under
+        // it), which HD texture packs redraw. ui/TitleLogo.bch's black on white card isn't what packs redraw.
+        0x0004_0000_0017_9800 => Art { logo: Some(Source { file: "effect/Tlp_Title_AB.arc.lz", texture: "8e580" }) },
         _ => return None,
     })
 }
@@ -381,29 +327,23 @@ fn shown(t: &Texture, look: &Look) -> Option<(Picture, u32)> {
     Some((Picture { width: hd.width, height: hd.height, rgba }, by))
 }
 
-/// Reads a game's backdrop and logo with `read_file` (a RomFS path to its unpacked bytes), as `look` shows
-/// them. Either may be missing: the picker then does without it (or, for a pack, uses the game's own). The
-/// backdrop comes out at the texture's own size whatever the look (it is blurred anyway), the logo as large as
-/// its picture.
-pub fn read(program_id: u64, read_file: impl Fn(&str) -> Option<Vec<u8>>, look: &Look) -> Result<(Option<Picture>, Option<Picture>), String> {
-    let art = art(program_id).ok_or_else(|| format!("no backdrop is known for title {program_id:016X}"))?;
+/// Reads a game's logo with `read_file` (a RomFS path to its unpacked bytes), as `look` shows it, as large as its
+/// picture. It may be missing: the picker then does without it (or, for a pack, uses the game's own).
+pub fn read(program_id: u64, read_file: impl Fn(&str) -> Option<Vec<u8>>, look: &Look) -> Result<Option<Picture>, String> {
+    // most games have no logo listed: that is a game read, not a failure to read it again next time
+    let Some(art) = art(program_id) else { return Ok(None) };
     let named = |file: &str, name: &str| read_file(file).and_then(|f| shown(texture(&textures(&f), name)?, look));
-    let backdrop = named(art.backdrop.file, art.backdrop.texture).map(|(p, by)| p.crop(SCREEN.0 * by, SCREEN.1 * by).shrink(by));
     let logo = match &art.logo {
         Some(source) => named(source.file, source.texture).and_then(|(p, _)| p.trim()),
         // the title screen's picture: the top screen in a larger texture, the rest padding; in the English
         // folder, E in the US release, U in the European one
         None => named(if program_id == exalt_mods::EUR { "ui/title_U.ctpk.lz" } else { "ui/title_E.ctpk.lz" }, "titleUpper").and_then(|(p, by)| p.crop(SCREEN.0 * by, SCREEN.1 * by).trim()),
     };
-    let logo = logo.map(|mut logo| {
+    Ok(logo.map(|mut logo| {
         while logo.width > LOGO_MAX || logo.height > LOGO_MAX { logo = logo.shrink(2); }
         logo
-    });
-    Ok((backdrop, logo))
+    }))
 }
-
-/// How far the backdrop is blurred, in pixels of its half-size copy (200x120 for a top screen picture).
-pub const BLUR_RADIUS: usize = 4;
 
 #[cfg(target_os = "android")]
 mod jni_bridge {
@@ -418,12 +358,11 @@ mod jni_bridge {
         std::fs::rename(&part, path).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// Writes the backdrop, blurred, to `backdrop` and the logo to `logo` (each removed when the game has
-    /// none the picker can use), and the game's own details to `info`: its HOME Menu name and publisher,
-    /// product code and title ID, a `key=value` line each. With a texture pack (`textures`, a folder as the
-    /// game reads it), what the pack draws in their place goes to `hd_backdrop` and `hd_logo` (each removed
-    /// when the pack has no picture for it). An error only when the game file can't be read.
-    fn extract(rom: &Path, [backdrop, logo, info]: [&Path; 3], textures: Option<&Path>, [hd_backdrop, hd_logo]: [&Path; 2]) -> Result<(), String> {
+    /// Writes the logo to `logo` (removed when the game has none the picker can use), and the game's own details
+    /// to `info`: its HOME Menu name and publisher, product code and title ID, a `key=value` line each. With a
+    /// texture pack (`textures`, a folder as the game reads it), what the pack draws in its place goes to
+    /// `hd_logo` (removed when the pack has no picture for it). An error only when the game file can't be read.
+    fn extract(rom: &Path, logo: &Path, info: &Path, textures: Option<&Path>, hd_logo: &Path) -> Result<(), String> {
         let title = zakuro_fs::Title::load(rom).map_err(|e| format!("The game file can't be read: {e}"))?;
         let smdh = title.exefs_file("icon").and_then(zakuro_fs::smdh::Smdh::parse);
         let clean = |s: &str| s.replace(['\n', '\r', '='], " ").trim().to_owned();
@@ -440,14 +379,13 @@ mod jni_bridge {
             let file = romfs.lookup(name).ok()?;
             exalt_mods::lz::unpack(title.read_romfs(&file, 0, file.data_size as usize)?).ok()
         };
-        let (picture, wordmark) = super::read(title.program_id(), &read_file, &super::Look::Own)?;
+        let wordmark = super::read(title.program_id(), &read_file, &super::Look::Own)?;
         let pack = textures.and_then(zakuro_gpu::pack::Pack::open);
-        let (hd_picture, hd_wordmark) = match &pack {
+        let hd_wordmark = match &pack {
             Some(pack) => super::read(title.program_id(), &read_file, &super::Look::Pack(pack))?,
-            None => (None, None),
+            None => None,
         };
-        let blur = |p: Option<super::Picture>| p.map(|p| p.blurred(super::BLUR_RADIUS));
-        for (path, found, hd) in [(backdrop, blur(picture), false), (logo, wordmark, false), (hd_backdrop, blur(hd_picture), true), (hd_logo, hd_wordmark, true)] {
+        for (path, found, hd) in [(logo, wordmark, false), (hd_logo, hd_wordmark, true)] {
             match found {
                 Some(p) => write(path, &p.bytes())?,
                 None => {
@@ -462,15 +400,14 @@ mod jni_bridge {
 
     /// Null when the game was read (each picture written when the game has it), else what went wrong.
     #[no_mangle]
-    pub extern "system" fn Java_io_github_zakuro_android_Backdrop_nativeExtract<'a>(mut env: JNIEnv<'a>, _: JClass<'a>, rom: JString<'a>, backdrop: JString<'a>, logo: JString<'a>, info: JString<'a>, textures: JString<'a>, hd_backdrop: JString<'a>, hd_logo: JString<'a>) -> jstring {
+    pub extern "system" fn Java_io_github_zakuro_android_Backdrop_nativeExtract<'a>(mut env: JNIEnv<'a>, _: JClass<'a>, rom: JString<'a>, logo: JString<'a>, info: JString<'a>, textures: JString<'a>, hd_logo: JString<'a>) -> jstring {
         // the picker's process starts no game: its log goes to logcat from here on
         crate::platform::init_log();
         let text = |env: &mut JNIEnv<'a>, s: &JString<'a>| env.get_string(s).map(String::from).unwrap_or_default();
-        let [rom, backdrop, logo, info, textures, hd_backdrop, hd_logo] =
-            [&rom, &backdrop, &logo, &info, &textures, &hd_backdrop, &hd_logo].map(|s| PathBuf::from(text(&mut env, s)));
+        let [rom, logo, info, textures, hd_logo] = [&rom, &logo, &info, &textures, &hd_logo].map(|s| PathBuf::from(text(&mut env, s)));
         // no texture pack: an empty path
         let textures = (!textures.as_os_str().is_empty()).then_some(textures.as_path());
-        let result = std::panic::catch_unwind(|| extract(&rom, [&backdrop, &logo, &info], textures, [&hd_backdrop, &hd_logo])).unwrap_or_else(|_| Err("Reading the game's backdrop failed unexpectedly.".to_owned()));
+        let result = std::panic::catch_unwind(|| extract(&rom, &logo, &info, textures, &hd_logo)).unwrap_or_else(|_| Err("Reading the game's logo failed unexpectedly.".to_owned()));
         match result {
             Ok(()) => std::ptr::null_mut(),
             Err(error) => env.new_string(error).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut()),
@@ -495,6 +432,11 @@ mod tests {
         c[0x60..0x67].copy_from_slice(b"tex.tga");
         for _ in 0..64 { c.extend_from_slice(&[rgba[3], rgba[2], rgba[1], rgba[0]]); } // stored A, B, G, R
         c
+    }
+
+    #[test]
+    fn a_game_with_no_logo_listed_reads_as_having_none() {
+        assert!(matches!(read(0x0004_0000_00FF_FF00, |_| None, &Look::Own), Ok(None)));
     }
 
     #[test]
@@ -600,17 +542,12 @@ mod tests {
     }
 
     #[test]
-    fn crop_trim_and_blur() {
+    fn crop_and_trim() {
         let mut p = Picture { width: 4, height: 2, rgba: vec![0; 32] };
         p.rgba[(1 * 4 + 2) * 4..][..4].copy_from_slice(&[9, 9, 9, 200]);
         let t = p.trim().unwrap();
         assert_eq!((t.width, t.height, &t.rgba[..]), (1, 1, &[9u8, 9, 9, 200][..]));
         assert_eq!(p.crop(2, 1).rgba.len(), 8);
-        // a flat picture stays flat when blurred, at half its size
-        let flat = Picture { width: 16, height: 8, rgba: [40u8, 80, 120, 255].repeat(128) };
-        let blurred = flat.blurred(3);
-        assert_eq!((blurred.width, blurred.height), (8, 4));
-        assert!(blurred.rgba.chunks(4).all(|p| p == [40, 80, 120, 255]));
     }
 
     #[test]
@@ -644,9 +581,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Reads the backdrop and logo of real dumps as setup does: EMBLEM_DUMPS=path;path, EMBLEM_OUT=folder
-    /// (backdrop-N.bin, blurred-N.bin, logo-N.bin). With EMBLEM_PACKS=folder;folder (a texture pack for each
-    /// dump, or empty), also what each pack draws in their place (hd-backdrop-N.bin, hd-logo-N.bin).
+    /// Reads the logo of real dumps as setup does: EMBLEM_DUMPS=path;path, EMBLEM_OUT=folder (logo-N.bin). With
+    /// EMBLEM_PACKS=folder;folder (a texture pack for each dump, or empty), also what each pack draws in its place
+    /// (hd-logo-N.bin).
     #[test]
     #[ignore]
     fn real_dumps() {
@@ -658,20 +595,15 @@ mod tests {
                 let file = romfs.lookup(name).ok()?;
                 exalt_mods::lz::unpack(title.read_romfs(&file, 0, file.data_size as usize)?).ok()
             };
-            let (backdrop, logo) = read(title.program_id(), &read_file, &Look::Own).unwrap();
-            let (backdrop, logo) = (backdrop.expect("a backdrop"), logo.expect("a logo"));
-            eprintln!("{rom}: backdrop {}x{}, logo {}x{}", backdrop.width, backdrop.height, logo.width, logo.height);
-            std::fs::write(format!("{out}/backdrop-{n}.bin"), backdrop.bytes()).unwrap();
-            std::fs::write(format!("{out}/blurred-{n}.bin"), backdrop.blurred(BLUR_RADIUS).bytes()).unwrap();
+            let logo = read(title.program_id(), &read_file, &Look::Own).unwrap().expect("a logo");
+            eprintln!("{rom}: logo {}x{}", logo.width, logo.height);
             std::fs::write(format!("{out}/logo-{n}.bin"), logo.bytes()).unwrap();
             let packs = std::env::var("EMBLEM_PACKS").unwrap_or_default();
             let Some(pack) = packs.split(';').nth(n).filter(|p| !p.is_empty()) else { continue };
             let pack = zakuro_gpu::pack::Pack::open(std::path::Path::new(pack)).expect("a texture pack");
-            let (backdrop, logo) = read(title.program_id(), &read_file, &Look::Pack(&pack)).unwrap();
-            for (name, found) in [("hd-backdrop", backdrop), ("hd-logo", logo)] {
-                eprintln!("{rom}: {name} {:?}", found.as_ref().map(|p| (p.width, p.height)));
-                if let Some(p) = found { std::fs::write(format!("{out}/{name}-{n}.bin"), p.bytes()).unwrap(); }
-            }
+            let found = read(title.program_id(), &read_file, &Look::Pack(&pack)).unwrap();
+            eprintln!("{rom}: hd-logo {:?}", found.as_ref().map(|p| (p.width, p.height)));
+            if let Some(p) = found { std::fs::write(format!("{out}/hd-logo-{n}.bin"), p.bytes()).unwrap(); }
         }
     }
 

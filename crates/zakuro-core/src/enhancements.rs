@@ -20,10 +20,13 @@ pub struct Enhancement {
 }
 
 /// the build a title runs, which an enhancement's code has to be made for:
-/// its update's version, or else its cartridge's revision.
+/// its update's remaster version, or else its cartridge's. the remaster
+/// version comes from the update's exheader, not its TMD: a CIA rebuilt by a
+/// decryptor can carry a wrong title version, and the remaster version is
+/// that version's major part, which every update raises.
 pub fn build(title: &zakuro_fs::Title) -> String {
     match title.update() {
-        Some(update) => format!("update {}.{}", update.version >> 10, update.version >> 4 & 0x3F),
+        Some(update) => format!("update {}", update.title.exheader.remaster_version),
         None => format!("rev{}", title.exheader.remaster_version),
     }
 }
@@ -61,7 +64,7 @@ pub fn for_title(program_id: u64, build: &str) -> Vec<Enhancement> {
 /// enhancements that leave out a title's own glow and have its 3D scene brightened in its
 /// place: the title, the build, the enhancement, and the copy of the scene the title still
 /// makes where the glow went, which marks the moment, after the 3D and before the 2D.
-const TONED: [(u64, &str, &str, zakuro_gpu::ToneCopy); 3] = [
+const TONED: [(u64, &str, &str, zakuro_gpu::ToneCopy); 4] = [
     (
         0x0004_0000_000A_0500,
         "rev0",
@@ -73,18 +76,18 @@ const TONED: [(u64, &str, &str, zakuro_gpu::ToneCopy); 3] = [
     // Awakening EUR: the same glow pass (the same code from 0x18D368, EUR's place for USA's
     // 0x18D3A0) into the same buffers
     (0x0004_0000_0009_F100, "rev0", "No glow", AWAKENING_TONE),
-    (
-        0x0004_0000_001B_4000,
-        "rev0",
-        "No glow",
-        // Fire Emblem Echoes' battle scene, 256x400 RGBA8, copied onto itself where the bloom
-        // was left out, on every frame (enhancements.txt). a bloom of its brighter parts and a
-        // lift fitted to the game's own glow over 16 steady battle frames (mean colour, chroma,
-        // brightness percentiles and edges: bloom 1.3), then the bloom taken to 1.0, softer.
-        // faded: through the swirls the copy's line width says how much of it to lay
-        zakuro_gpu::ToneCopy { input: 0x1800_0000, output: 0x1800_0000, size: 0x6_4000, lift: 0.3, gain: 1.0, contrast: 1.0, saturation: 1.1, bloom: 1.0, threshold: 0.4, faded: true },
-    ),
+    (0x0004_0000_001B_4000, "rev0", "No glow", ECHOES_TONE),
+    // Echoes' update: its glow pass draws into the same buffers
+    (0x0004_0000_001B_4000, "update 1", "No glow", ECHOES_TONE),
 ];
+
+// Fire Emblem Echoes' battle scene, 256x400 RGBA8, copied onto itself where the bloom
+// was left out, on every frame (enhancements.txt). a bloom of its brighter parts and a
+// lift fitted to the game's own glow over 16 steady battle frames (mean colour, chroma,
+// brightness percentiles and edges: bloom 1.3), then the bloom taken to 1.0, softer.
+// faded: through the swirls the copy's line width says how much of it to lay
+const ECHOES_TONE: zakuro_gpu::ToneCopy =
+    zakuro_gpu::ToneCopy { input: 0x1800_0000, output: 0x1800_0000, size: 0x6_4000, lift: 0.3, gain: 1.0, contrast: 1.0, saturation: 1.1, bloom: 1.0, threshold: 0.4, faded: true };
 
 const AWAKENING_TONE: zakuro_gpu::ToneCopy =
     zakuro_gpu::ToneCopy { input: 0x1800_0000, output: 0x1838_0000, size: 0x6_8000, lift: 1.0, gain: 1.33, contrast: 1.02, saturation: 1.375, bloom: 0.0, threshold: 0.0, faded: false };
@@ -92,13 +95,14 @@ const AWAKENING_TONE: zakuro_gpu::ToneCopy =
 /// the buffers a title draws twice as wide as the screen and halves itself, its own
 /// supersampling, which the host's GPU draws at half the scale across above 1x: the title,
 /// the build, and each buffer's address and width. at 1x the title's own halving stays.
-const SQUEEZED: [(u64, &str, Buffers); 1] = [(
-    0x0004_0000_001B_4000,
-    "rev0",
-    // Fire Emblem Echoes' 3D scene, 480 of 512 columns drawn, color and depth, which a
-    // bilinear draw halves into the 240 of the top screen's (map and battle alike)
-    &[(0x1F00_0000, 512), (0x1F30_0000, 512)],
-)];
+const SQUEEZED: [(u64, &str, Buffers); 2] = [
+    (0x0004_0000_001B_4000, "rev0", ECHOES_SCENE),
+    (0x0004_0000_001B_4000, "update 1", ECHOES_SCENE),
+];
+
+// Fire Emblem Echoes' 3D scene, 480 of 512 columns drawn, color and depth, which a
+// bilinear draw halves into the 240 of the top screen's (map and battle alike)
+const ECHOES_SCENE: Buffers = &[(0x1F00_0000, 512), (0x1F30_0000, 512)];
 
 /// buffers by address and width in pixels.
 type Buffers = &'static [(u32, u32)];
@@ -114,15 +118,9 @@ pub fn squeezed(program_id: u64, build: &str) -> Vec<(u32, u32)> {
 /// fill inside one goes in whole tiles, so what reads it at another width sees its tiles
 /// in another order, which the GPU copies as they are at any scale, rather than the CPU
 /// waiting for the buffer to come down.
-const HELD: [(u64, &str, Regions); 2] = [
-    (
-        0x0004_0000_001B_4000,
-        "rev0",
-        // Fire Emblem Echoes' battle glow (the swirls into and out of a battle, a special
-        // attack's flash): the scene halved into it, padded, halved twice more inside it and
-        // read back at 64 and 32 wide by the blur draws drawn into it at 128
-        &[(0x1F10_8D00, 0x2_0000, 128)],
-    ),
+const HELD: [(u64, &str, Regions); 3] = [
+    (0x0004_0000_001B_4000, "rev0", ECHOES_GLOW),
+    (0x0004_0000_001B_4000, "update 1", ECHOES_GLOW),
     (
         0x0004_0000_0017_9800,
         "rev0",
@@ -135,9 +133,38 @@ const HELD: [(u64, &str, Regions); 2] = [
 /// buffers by address, length in bytes and width in pixels.
 type Regions = &'static [(u32, u32, u32)];
 
+// Fire Emblem Echoes' battle glow (the swirls into and out of a battle, a special
+// attack's flash): the scene halved into it, padded, halved twice more inside it and
+// read back at 64 and 32 wide by the blur draws drawn into it at 128
+const ECHOES_GLOW: Regions = &[(0x1F10_8D00, 0x2_0000, 128)];
+
 /// the buffers of this build the GPU keeps on itself whole, see HELD.
 pub fn held(program_id: u64, build: &str) -> Vec<(u32, u32, u32)> {
     HELD.iter().filter(|&&(id, made_for, _)| id == program_id && made_for == build).flat_map(|&(.., regions)| regions.iter().copied()).collect()
+}
+
+/// the depth buffers, by title and build, that a title draws over memory it showed a color
+/// buffer in a moment before, as a clear: whatever the GPU drew there as color is dead once the
+/// depth buffer is looked up, so the host skips writing it back (which waits for the GPU). the
+/// draws that clear them are shaded on the GPU, so their coverage of the color buffer can
+/// not be checked from the CPU: each entry is a measured fact about one title, never general.
+const DEAD_COLORS: [(u64, &str, &[u32]); 6] = [
+    // Super Smash Bros. for Nintendo 3DS: the bottom screen's 256x320 color buffer shares
+    // 0x1F320C00 with the top screen's 512x400 depth/stencil buffer, which the match clears
+    // with draws every frame once the bottom screen has been shown (Battlefield)
+    (0x0004_0000_000E_DF00, "rev0", &[0x1F32_0C00]),
+    (0x0004_0000_000E_DF00, "update 34", &[0x1F32_0C00]),
+    // the European (0xEE000) and Japanese (0xB8B00) releases, same buffers at the same address on the
+    // cartridge-era base (rev2) and with the update, found by replaying the Battlefield route on each
+    (0x0004_0000_000E_E000, "rev2", &[0x1F32_0C00]),
+    (0x0004_0000_000E_E000, "update 34", &[0x1F32_0C00]),
+    (0x0004_0000_000B_8B00, "rev2", &[0x1F32_0C00]),
+    (0x0004_0000_000B_8B00, "update 34", &[0x1F32_0C00]),
+];
+
+/// the depth buffers of this build over which color the GPU drew is dead, see DEAD_COLORS.
+pub fn dead_colors(program_id: u64, build: &str) -> Vec<u32> {
+    DEAD_COLORS.iter().filter(|&&(id, made_for, _)| id == program_id && made_for == build).flat_map(|&(.., depth)| depth.iter().copied()).collect()
 }
 
 /// the enhancements of this build that leave out a glow, and the copy marking where the scene
@@ -153,7 +180,7 @@ pub fn cheats(program_id: u64, build: &str, on: &[String]) -> Vec<Cheat> {
         .into_iter()
         .map(|enhancement| {
             let credit = if enhancement.name == "No Outlines" {
-                "Community code from the CTRPF code archive; matches the existing Ultra Moon v1.0 override.".to_owned()
+                "Community code.".to_owned()
             } else {
                 format!("Code by {}, from the 60 FPS thread on GBAtemp.", enhancement.author)
             };
@@ -181,24 +208,122 @@ mod tests {
         assert!(!fps.note.is_empty());
         assert_eq!(fps.lines, ["D3000000 08000000", "2020A748 0000003C", "D2000000 00000000"]);
         assert!(for_title(0x0004_0000_0008_C300, "rev0").is_empty());
-        assert!(for_title(0x0004_0000_0008_C300, "update 1.1").is_empty());
+        assert!(for_title(0x0004_0000_0008_C300, "update 1").is_empty());
 
         let cheats = cheats(0x0004_0000_0008_C300, "rev2", &["60 FPS".to_owned()]);
         assert!(cheats[0].enabled && cheats[0].builtin);
         assert_eq!(cheats[0].notes.len(), 2);
     }
 
+    /// an update's build comes from its exheader's remaster version, also when
+    /// a decryptor left its TMD with the remaster version in place of the title
+    /// version (ORAS v1.4: 7 instead of 7280).
     #[test]
-    fn ultra_moon_outlines_patch_is_limited_to_the_original_build() {
-        let id = 0x0004_0000_001B_5100;
-        let original = for_title(id, "rev0");
-        let outlines = original.iter().find(|code| code.name == "No Outlines").unwrap();
-        assert_eq!(outlines.lines, ["0042E2B8 E320F000"]);
-        assert!(!for_title(id, "rev1").iter().any(|code| code.name == "No Outlines"));
-        assert!(!for_title(id, "update 1.2").iter().any(|code| code.name == "No Outlines"));
-        let cheats = cheats(id, "rev0", &["No Outlines".into()]);
-        assert!(cheats.iter().find(|cheat| cheat.name == "No Outlines").unwrap().enabled);
-        assert!(!cheats.iter().find(|cheat| cheat.name == "60 FPS").unwrap().enabled);
+    fn an_updates_build_is_its_remaster_version() {
+        use zakuro_fs::testing::{cia, ncch, write};
+        const GAME: u64 = 0x0004_0000_0011_C400;
+        const UPDATE: u64 = 0x0004_000E_0011_C400;
+        let game = write("enhancements-build", "game.cxi", &ncch(GAME, Some(&[1; 8]), &[]));
+        let mut title = zakuro_fs::Title::load(&game).unwrap();
+        assert_eq!(build(&title), "rev0");
+        for tmd_version in [7280, 7] {
+            let path = write("enhancements-build", "update.cia", &cia(UPDATE, tmd_version, &[(0, Some(&ncch(UPDATE, Some(&[2; 8]), &[])))]));
+            let mut update = zakuro_fs::Update::load(&path).unwrap();
+            update.title.exheader.remaster_version = 7;
+            title.attach_update(update);
+            assert_eq!(build(&title), "update 7", "TMD version {tmd_version}");
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_file(game).unwrap();
+    }
+
+    #[test]
+    fn gen7_outlines_patches_are_limited_to_the_builds_they_were_checked_on() {
+        // Ultra Sun's setter is 4 bytes before Ultra Moon's on the cartridge and in v1.2 (update 2);
+        // Sun and Moon share theirs, v1.2 being update 2. each address was read in that build's code
+        let builds: [(u64, &str, &str); 8] = [
+            (0x0004_0000_0016_4800, "rev0", "0041B748 E320F000"),
+            (0x0004_0000_0016_4800, "update 2", "0041CFCC E320F000"),
+            (0x0004_0000_0017_5E00, "rev0", "0041B748 E320F000"),
+            (0x0004_0000_0017_5E00, "update 2", "0041CFCC E320F000"),
+            (0x0004_0000_001B_5000, "rev0", "0042E2B4 E320F000"),
+            (0x0004_0000_001B_5000, "update 2", "0042FBA4 E320F000"),
+            (0x0004_0000_001B_5100, "rev0", "0042E2B8 E320F000"),
+            (0x0004_0000_001B_5100, "update 2", "0042FBA8 E320F000"),
+        ];
+        for (id, build, line) in builds {
+            let outlines: Vec<_> = for_title(id, build).into_iter().filter(|code| code.name == "No Outlines").collect();
+            assert_eq!(outlines.len(), 1, "{id:016X} {build}");
+            assert_eq!(outlines[0].lines, [line], "{id:016X} {build}");
+            let cheats = cheats(id, build, &["No Outlines".into()]);
+            assert!(cheats.iter().find(|cheat| cheat.name == "No Outlines").unwrap().enabled);
+            assert!(cheats.iter().filter(|cheat| cheat.name != "No Outlines").all(|cheat| !cheat.enabled));
+        }
+        for id in [0x0004_0000_0016_4800, 0x0004_0000_0017_5E00, 0x0004_0000_001B_5000, 0x0004_0000_001B_5100] {
+            for unchecked in ["rev1", "update 1", "update 3"] {
+                assert!(!for_title(id, unchecked).iter().any(|code| code.name == "No Outlines"), "{id:016X} {unchecked}");
+            }
+        }
+    }
+
+    #[test]
+    fn oras_outlines_patches_are_limited_to_the_builds_they_were_checked_on() {
+        // the update's constants sit 0x28C past the cartridge's; both games share the addresses. Each build also NOPs
+        // the main render path's call of the edge pass, so No Outlines does not draw the (then invisible) effect at all
+        for id in [0x0004_0000_0011_C400, 0x0004_0000_0011_C500] {
+            for (build, first, second, edge_call) in
+                [("rev3", "00379EB4", "00379EB8", "0038C1C8"), ("update 7", "0037A140", "0037A144", "0038C454")]
+            {
+                let outlines: Vec<_> = for_title(id, build).into_iter().filter(|code| code.name == "No Outlines").collect();
+                assert_eq!(outlines.len(), 1, "{id:016X} {build}");
+                let patched = [format!("{first} 00000000"), format!("{second} 00000000"), format!("{edge_call} E320F000")];
+                assert_eq!(
+                    outlines[0].lines,
+                    ["D3000000 00000000", &patched[0], &patched[1], &patched[2], "D2000000 00000000"],
+                    "{id:016X} {build}"
+                );
+            }
+            for unchecked in ["rev2", "update 6", "update 0"] {
+                assert!(!for_title(id, unchecked).iter().any(|code| code.name == "No Outlines"), "{id:016X} {unchecked}");
+            }
+        }
+    }
+
+    /// the Gen 6 and Gen 7 games' 16:9 in their last update: the cartridge's code unchanged in the zeros after the
+    /// update's text, called from the same instruction of the perspective setter. X and Y also have No Outlines there.
+    #[test]
+    fn pokemon_updates_have_the_cartridges_widescreen_at_their_own_addresses() {
+        let builds: [(u64, &str, &str, u32, u32); 8] = [
+            (0x0004_0000_0005_5D00, "rev0", "update 5", 0x002F_E1F0, 0x0053_ED60),
+            (0x0004_0000_0005_5E00, "rev0", "update 5", 0x002F_E1F0, 0x0053_ED60),
+            (0x0004_0000_0011_C400, "rev3", "update 7", 0x0031_5B68, 0x0057_9900),
+            (0x0004_0000_0011_C500, "rev3", "update 7", 0x0031_5B68, 0x0057_9900),
+            (0x0004_0000_0016_4800, "rev0", "update 2", 0x0035_AACC, 0x0059_7700),
+            (0x0004_0000_0017_5E00, "rev0", "update 2", 0x0035_AACC, 0x0059_7700),
+            (0x0004_0000_001B_5000, "rev0", "update 2", 0x0036_31E4, 0x005B_B900),
+            (0x0004_0000_001B_5100, "rev0", "update 2", 0x0036_31E4, 0x005B_B900),
+        ];
+        let words = |id, build: &str, name: &str| -> Vec<(u32, u32)> {
+            let code = for_title(id, build).into_iter().find(|code| code.name == name).unwrap_or_else(|| panic!("{id:016X} {build}: no {name}"));
+            code.lines.iter().map(|line| (u32::from_str_radix(&line[..8], 16).unwrap(), u32::from_str_radix(&line[9..], 16).unwrap())).collect()
+        };
+        let target = |(site, word): (u32, u32)| site.wrapping_add(8).wrapping_add((((word << 8) as i32) >> 6) as u32);
+        for (id, cartridge, update, hook, cave) in builds {
+            let (rev, updated) = (words(id, cartridge, "16:9"), words(id, update, "16:9"));
+            let (call, code) = updated.split_last().unwrap();
+            assert_eq!((call.0, target(*call)), (hook, cave), "{id:016X}");
+            let expected: Vec<(u32, u32)> = rev[..rev.len() - 1].iter().zip((cave..).step_by(4)).map(|(&(_, word), at)| (at, word)).collect();
+            assert_eq!(code, expected, "{id:016X}");
+            for unchecked in ["update 1", "update 3", "update 4", "update 6"] {
+                assert!(!for_title(id, unchecked).iter().any(|code| code.name == "16:9"), "{id:016X} {unchecked}");
+            }
+        }
+        for id in [0x0004_0000_0005_5D00, 0x0004_0000_0005_5E00] {
+            for (build, sites) in [("rev0", [0x0036_1D34, 0x0036_1D38, 0x0037_4818]), ("update 5", [0x0036_2ED8, 0x0036_2EDC, 0x0037_59BC])] {
+                let patched = [(sites[0], 0), (sites[1], 0), (sites[2], 0xE320_F000)];
+                assert_eq!(words(id, build, "No Outlines")[1..4], patched, "{id:016X} {build}");
+            }
+        }
     }
 
     /// Awakening USA's 16:9, relocated from the EUR code: its sites, and a cave in the text
@@ -315,6 +440,38 @@ mod tests {
         assert!(plain.lines.iter().filter(|line| line.starts_with("00527")).all(|line| u32::from_str_radix(&line[..8], 16).unwrap() < 0x0052_7200));
     }
 
+    /// Echoes' update (remaster version 1) has the rev0 enhancements relocated: the same number of
+    /// words, each hook's call reaching the cave moved past the update's longer text (which ends
+    /// at 0x5279A0), and the same buffers kept on the GPU.
+    #[test]
+    fn echoes_update_has_its_enhancements_relocated_past_its_text() {
+        let id = 0x0004_0000_001B_4000;
+        for name in ["No glow", "Combat 60 fps", "16:9"] {
+            let lines = |build| for_title(id, build).into_iter().find(|code| code.name == name).unwrap().lines;
+            assert_eq!(lines("update 1").len(), lines("rev0").len(), "{name}");
+        }
+        let words = |name: &str| -> Vec<(u32, u32)> {
+            let code = for_title(id, "update 1").into_iter().find(|code| code.name == name).unwrap();
+            code.lines.iter().map(|line| (u32::from_str_radix(&line[..8], 16).unwrap(), u32::from_str_radix(&line[9..], 16).unwrap())).collect()
+        };
+        let target = |(site, word): (u32, u32)| site.wrapping_add(8).wrapping_add((((word << 8) as i32) >> 6) as u32);
+        let wide = words("16:9");
+        let (cave, calls) = wide.split_at(wide.len() - 3);
+        assert!(cave.iter().all(|&(addr, _)| (0x0052_79A0..0x0052_8000).contains(&addr)), "inside the text's last page, after its end");
+        let reached: Vec<(u32, u32)> = calls.iter().map(|&call| (call.0, target(call))).collect();
+        assert_eq!(reached, [(0x0012_CE80, 0x0052_7CC0), (0x003E_3580, 0x0052_7CF0), (0x0019_2FF0, 0x0052_7D20)]);
+        assert!(cave.contains(&(0x0052_7D54, 0x0013_3333)) && cave.contains(&(0x0052_7D58, (16.0f32 / 15.0).to_bits())));
+        let plain = words("No glow");
+        assert_eq!(target(*plain.last().unwrap()), 0x0052_79C0);
+        assert!(plain.iter().any(|&(addr, word)| addr >= 0x0052_79C0 && word == 0x005F_0DA4), "the glow state, 8 bytes on");
+        let combat = words("Combat 60 fps");
+        assert!(combat.iter().all(|&(addr, _)| addr >= 0x0052_79C0 || addr < 0x0050_0000), "no word in the text's own last bytes");
+        assert!(combat.contains(&(0x0052_7C14, 0x005C_84CC)), "the frame pacing, 0xC on");
+        assert_eq!(tones(id, "update 1"), tones(id, "rev0"));
+        assert_eq!(squeezed(id, "update 1"), squeezed(id, "rev0"));
+        assert_eq!(held(id, "update 1"), held(id, "rev0"));
+    }
+
     #[test]
     fn every_listed_code_is_code() {
         for line in LIST.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with('=') && !line.contains('|')) {
@@ -382,18 +539,43 @@ mod tests {
         assert!(inside(5.0 / 3.0) && !inside(4.0 / 3.0) && !inside(16.0 / 9.0));
     }
 
+    /// Smash 3DS's 16:9 for the cartridge and for its v34.30.0 update: the same cave, each
+    /// hooked by a bl in place of the builder's `vmov.f32 s17, s1` (0x10 into the builder, which is
+    /// at 0x372AEC and 0x380BAC), with the cave in the zero padding after the text.
     #[test]
-    fn echoes_and_fates_rev0_keep_their_glow_buffers_on_the_gpu() {
+    fn smash_widescreen_hooks_the_perspective_builder_in_the_cartridge_and_in_the_update() {
+        const SMASH: u64 = 0x0004_0000_000E_DF00;
+        let words = |build: &str| -> Vec<(u32, u32)> {
+            let wide = for_title(SMASH, build).into_iter().find(|code| code.name == "16:9").unwrap();
+            wide.lines.iter().map(|line| (u32::from_str_radix(&line[..8], 16).unwrap(), u32::from_str_radix(&line[9..], 16).unwrap())).collect()
+        };
+        let target = |(site, word): (u32, u32)| site.wrapping_add(8).wrapping_add((((word << 8) as i32) >> 6) as u32);
+        let mut caves = Vec::new();
+        for (build, builder, cave_start, text_pages_end) in [("rev0", 0x0037_2AEC, 0x00A8_1500, 0x00A8_2000), ("update 34", 0x0038_0BAC, 0x00B6_1200, 0x00B6_2000)] {
+            let all = words(build);
+            let (&call, cave) = all.split_last().unwrap();
+            assert!(cave.iter().enumerate().all(|(i, &(address, _))| address == cave_start + 4 * i as u32), "{build}: one run from the cave start");
+            assert!(cave.last().unwrap().0 < text_pages_end, "{build}: inside the text's last page");
+            assert_eq!(call.1 >> 24, 0xEB, "{build}: a bl");
+            assert_eq!((call.0, target(call)), (builder + 0x10, cave_start), "{build}: hook");
+            caves.push(cave.iter().map(|&(_, word)| word).collect::<Vec<_>>());
+        }
+        assert_eq!(caves[0], caves[1], "the cave does not depend on where it is");
+        assert!(for_title(SMASH, "update 33").is_empty());
+    }
+
+    #[test]
+    fn echoes_and_fates_keep_their_glow_buffers_on_the_gpu() {
         assert_eq!(held(0x0004_0000_001B_4000, "rev0"), vec![(0x1F10_8D00, 0x2_0000, 128)]);
-        assert!(held(0x0004_0000_001B_4000, "update 1.1").is_empty());
+        assert_eq!(held(0x0004_0000_001B_4000, "update 1"), vec![(0x1F10_8D00, 0x2_0000, 128)]);
         assert_eq!(held(0x0004_0000_0017_9800, "rev0"), vec![(0x1F0A_6280, 0x2_0000, 128)]);
         assert!(held(0x0004_0000_000A_0500, "rev0").is_empty());
     }
 
     #[test]
-    fn only_echoes_rev0_draws_its_scene_squeezed() {
+    fn only_echoes_draws_its_scene_squeezed() {
         assert_eq!(squeezed(0x0004_0000_001B_4000, "rev0"), vec![(0x1F00_0000, 512), (0x1F30_0000, 512)]);
-        assert!(squeezed(0x0004_0000_001B_4000, "update 1.1").is_empty());
+        assert_eq!(squeezed(0x0004_0000_001B_4000, "update 1"), vec![(0x1F00_0000, 512), (0x1F30_0000, 512)]);
         assert!(squeezed(0x0004_0000_000A_0500, "rev0").is_empty());
     }
 }

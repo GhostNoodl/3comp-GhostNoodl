@@ -5,16 +5,15 @@ controller presets and performance settings remain in place.
 
 ## Map fast-forward to a button
 
-Open a game's **Settings → Button mapping**. Select **Fast-forward (hold)**,
-then press and release a physical controller button. Its Android button name
-appears beside the action. Set **Fast-forward speed (%)**, select **Use these
-settings**, then **Save**. During play use **Save & restart** to apply changes.
+Fast forward is on the triggers by default: the right trigger speeds the game up
+and the left trigger slows it back down. To use other buttons, open a game's
+**Settings → Button mapping**, select **Fast forward: faster** (or **Fast forward:
+slower**), then press and release a physical controller button. Its Android
+button name appears beside the action. Select **Use these settings**, then
+**Save**. During play use **Save & restart** to apply changes.
 
-Hold the mapped button to use the selected speed; release it to restore the
-game's saved **Performance → Game speed limit**. The initial hotkey speed is
-150%; unlimited, 100%, 200%, 300% and 400% are also available. This changes the
-emulation clock limit, independently of the presentation cap, and cannot make
-a device run faster than its CPU/GPU allow. No button is taken over by default.
+**Performance → Fast forward: max speed** (2× or 3×) and **Fast forward: trigger**
+(toggle or hold) set how it behaves; see [Android](android.md).
 
 The same menu maps console buttons, disables physical inputs (**None**) and
 maps the motion gate. A new assignment replaces that physical button's previous

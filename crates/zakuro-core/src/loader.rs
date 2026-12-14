@@ -2,7 +2,7 @@
 
 use zakuro_common::memory_map::*;
 use zakuro_common::ConsoleModel;
-use zakuro_fs::{MemoryType, Title};
+use zakuro_fs::{ExHeader, MemoryType, Title};
 
 use crate::memory::{self, MemoryState, Permission};
 use crate::{Config, System};
@@ -15,6 +15,8 @@ pub enum LoadError {
     ShortCodeImage,
     #[error("Native game code could not be loaded: {0}")]
     NativeLibrary(String),
+    #[error("the game's code doesn't fit in its memory: {0}")]
+    CodeDoesNotFit(String),
 }
 
 /// whether a title id is the same game's or its update's, which share the
@@ -81,7 +83,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
     let mut title = Title::load(path)?;
     log::info!("loaded {}", title.describe());
     let updated = config.update.as_ref().is_some_and(|update| attach_update(&mut title, update));
-    crate::mods::lay(&mut title, config.data_dir.as_deref());
+    crate::mods::lay(&mut title, config.data_dir.as_deref())?;
     let dlc = load_dlc(&title, &config.dlc);
 
     let exheader = &title.exheader;
@@ -126,6 +128,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
     system.tones = crate::enhancements::tones(title.program_id(), &build);
     system.gpu.set_squeezed(crate::enhancements::squeezed(title.program_id(), &build));
     system.gpu.set_held(crate::enhancements::held(title.program_id(), &build));
+    system.gpu.set_dead_colors(crate::enhancements::dead_colors(title.program_id(), &build));
     system.memory = memory::Memory::new(system.config.new3ds, app_bytes);
     system.kernel = crate::kernel::Kernel::new(
         title.program_id(),
@@ -232,6 +235,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
     }
     let mut on_gpu = false;
     if system.config.hardware_renderer {
+        system.gpu.set_half_res_bottom(system.config.half_res_bottom);
         match system.gpu.enable_hardware_renderer(system.config.resolution, system.config.device.clone(), Some(title.program_id())) {
             Ok(name) => {
                 log::info!("drawing on {name} through Vulkan");
@@ -257,9 +261,10 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
         }
     }
     // HD movies the player imported from their own copy, drawn in place of
-    // the title's movie frames, see zakuro_gpu::movie
+    // the title's movie frames, see zakuro_gpu::movie. on whenever they are
+    // there: they are removed on their own, not by the texture packs' switch
     zakuro_gpu::movie::set(None);
-    if let Some(data_dir) = system.config.data_dir.as_deref().filter(|_| system.config.texture_packs) {
+    if let Some(data_dir) = system.config.data_dir.as_deref() {
         let dir = crate::mods::dir(data_dir, title.program_id()).join("movies");
         if dir.join("movies.json").exists() {
             match on_gpu {
@@ -292,7 +297,7 @@ pub fn swap_recompiled(system: &mut System, path: &std::path::Path) -> Result<()
     system.recompiled = None;
     let mut library = crate::recompiled::Library::open(path).map_err(|error| format!("could not load {}, {error}", path.display()))?;
     if !library.checks_itself() {
-        let modded = crate::mods::code(title, system.config.data_dir.as_deref()).is_ok_and(|(_, modded)| modded);
+        let (_, modded) = crate::mods::code(title, system.config.data_dir.as_deref()).map_err(|error| error.to_string())?;
         if modded || title.update().is_some() {
             let what = if modded { "a mod" } else { "the update" };
             return Err(format!("{what} changed the game's code and {} can't tell where", path.display()));
@@ -387,10 +392,57 @@ fn map_special_pages(system: &mut System, app_bytes: u32, app_mem_type: u32) {
     );
 }
 
+/// where a title's code goes, from its exheader: the bytes its segments'
+/// pages hold, and the BSS past .data's pages, where it starts and its size
+/// in whole pages.
+pub(crate) struct CodeLayout {
+    pub paged: u32,
+    pub bss_start: u32,
+    pub bss_size: u32,
+}
+
+impl CodeLayout {
+    /// the layout exheader describes, none when its numbers overflow or a
+    /// segment says it is bigger than its pages, which no game's exheader
+    /// does and a broken mod's can.
+    pub(crate) fn of(exheader: &ExHeader) -> Option<CodeLayout> {
+        let mut paged = 0u32;
+        for segment in [exheader.text, exheader.rodata, exheader.data] {
+            let bytes = segment.num_pages.checked_mul(PAGE_SIZE)?;
+            if segment.size > bytes {
+                return None;
+            }
+            segment.address.checked_add(bytes)?;
+            paged = paged.checked_add(bytes)?;
+        }
+        let data = exheader.data;
+        // BSS starts right where .data's bytes end, in the rest of its last
+        // page; what does not fit there gets pages of its own
+        let bss_start = data.address + data.num_pages * PAGE_SIZE;
+        let bss_end = data.address.checked_add(data.size)?.checked_add(exheader.bss_size)?;
+        let bss_size = match bss_end.checked_sub(bss_start) {
+            Some(bytes) if bytes > 0 => bytes.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1),
+            _ => 0,
+        };
+        bss_start.checked_add(bss_size)?;
+        Some(CodeLayout { paged, bss_start, bss_size })
+    }
+
+    /// the most code the layout holds: the segments' pages, then the BSS,
+    /// where the image goes on flat, as Luma3DS and Citra lay it.
+    pub(crate) fn limit(&self) -> usize {
+        self.paged as usize + self.bss_size as usize
+    }
+}
+
 /// maps the code segments, saying whether a mod changed them.
 fn map_code(system: &mut System, title: &Title) -> Result<bool, LoadError> {
     let (code, modded) = crate::mods::code(title, system.config.data_dir.as_deref())?;
     let exheader = &title.exheader;
+    let layout = CodeLayout::of(exheader).ok_or_else(|| LoadError::CodeDoesNotFit("the exheader's segments overflow".to_owned()))?;
+    if code.len() > layout.limit() {
+        return Err(LoadError::CodeDoesNotFit(format!("0x{:X} bytes of code, room for 0x{:X}", code.len(), layout.limit())));
+    }
 
     let segments = [
         (".text", exheader.text, Permission::RX, 0u32),
@@ -417,7 +469,7 @@ fn map_code(system: &mut System, title: &Title) -> Result<bool, LoadError> {
             .memory
             .phys
             .allocate_top(system.kernel.memory_region, mapped_size)
-            .expect("FCRAM for a code segment");
+            .ok_or_else(|| LoadError::CodeDoesNotFit(format!("no room in memory for {name}, 0x{mapped_size:X} bytes")))?;
         system.memory.map(
             info.address,
             block.addr,
@@ -447,17 +499,14 @@ fn map_code(system: &mut System, title: &Title) -> Result<bool, LoadError> {
         );
     }
 
-    // BSS starts right where .data's bytes end, in the rest of its last page,
-    // and must start zeroed. what does not fit there gets pages of its own.
-    let bss_start = exheader.data.address + exheader.data.num_pages * PAGE_SIZE;
-    let bss_end = exheader.data.address + exheader.data.size + exheader.bss_size;
-    if bss_end > bss_start {
-        let bss_size = zakuro_common::bits::align_up(bss_end - bss_start, PAGE_SIZE);
+    // the BSS past .data's pages must start zeroed
+    let CodeLayout { paged, bss_start, bss_size } = layout;
+    if bss_size > 0 {
         let block = system
             .memory
             .phys
             .allocate_top(system.kernel.memory_region, bss_size)
-            .expect("FCRAM for BSS");
+            .ok_or_else(|| LoadError::CodeDoesNotFit(format!("no room in memory for .bss, 0x{bss_size:X} bytes")))?;
         system.memory.map(
             bss_start,
             block.addr,
@@ -469,15 +518,10 @@ fn map_code(system: &mut System, title: &Title) -> Result<bool, LoadError> {
         log::debug!("mapped .bss at 0x{bss_start:08X}, 0x{bss_size:X} bytes");
         // the image goes on past .data's pages into the BSS, flat, as Luma3DS
         // and Citra lay it, where mods made with Magikoopa put their code, in
-        // BSS their exheader.bin makes bigger
-        let past_data = ((exheader.text.num_pages + exheader.rodata.num_pages + exheader.data.num_pages) * PAGE_SIZE) as usize;
-        if let Some(tail) = code.get(past_data..).filter(|tail| !tail.is_empty()) {
-            let fits = tail.len().min(bss_size as usize);
-            system.memory.write_physical(block.addr, &tail[..fits]);
-            log::info!("0x{fits:X} bytes of code past .data, from a mod, are in the BSS at 0x{bss_start:08X}");
-            if fits < tail.len() {
-                log::warn!("0x{:X} bytes of a mod's code reach past the BSS and are left out", tail.len() - fits);
-            }
+        // BSS their exheader.bin makes bigger. the code was checked to fit
+        if let Some(tail) = code.get(paged as usize..).filter(|tail| !tail.is_empty()) {
+            system.memory.write_physical(block.addr, tail);
+            log::info!("0x{:X} bytes of code past .data, from a mod, are in the BSS at 0x{bss_start:08X}", tail.len());
         }
     }
 

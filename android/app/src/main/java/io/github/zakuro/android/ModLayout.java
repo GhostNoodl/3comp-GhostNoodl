@@ -43,16 +43,18 @@ final class ModLayout {
     }
 
     /**
-     * The game's region as the names mods use for it in file names. EmblemDS's games are known by their cart codes
-     * (EmblemGames), whose last letter is the region.
+     * The names mods use in file names for the region the game runs as, from its product code (CTR-P-AFEE). This is
+     * the runtime's rule (zakuro-core cfg.rs, region_for_product_code), which tells the game its console region: J
+     * Japan, P Europe, anything else the Americas (worldwide carts such as Pokémon's end in A). Null with no code: the
+     * region is then unknown, and no patch is guessed.
      */
-    private static String[] regionNames(String titleId) {
-        EmblemGames.Entry game = EmblemGames.entry(titleId);
-        String code = game != null ? game.code : "J";
+    static String[] regionNames(String product) {
+        String code = product == null ? "" : product.trim();
+        if (code.isEmpty()) return null;
         switch (code.charAt(code.length() - 1)) {
-            case 'E': return new String[]{"na", "us", "usa"};
+            case 'J': return new String[]{"jp", "jpn"};
             case 'P': return new String[]{"eu", "pal", "eur"};
-            default: return new String[]{"jp", "jpn"};
+            default: return new String[]{"na", "us", "usa"};
         }
     }
     private static final int MAX_DEPTH = 16, MAX_FILES = 200000;
@@ -127,7 +129,7 @@ final class ModLayout {
      * The layers of the mod in the folder: the folder's own files (named packName unless the folder has a name of its
      * own, as a mod's folder usually does), and one per modpack. Null when it holds nothing of a mod.
      */
-    static Result detect(ImportPlan.Source source, ImportPlan.Entry picked, String packName, String titleId) throws IOException {
+    static Result detect(ImportPlan.Source source, ImportPlan.Entry picked, String packName, String titleId, String product) throws IOException {
         Result result = new Result();
         if (picked.name.equalsIgnoreCase("romfs") || picked.name.equalsIgnoreCase("romfs_ext")) {
             // a folder that is itself the romfs
@@ -150,9 +152,9 @@ final class ModLayout {
                     case "exefs": codeFolder(source, entry, base); break;
                     case "ips": ipsFolder(source, entry, base); break;
                     case "textures": walk(source, entry, "textures/", base, count, 0); break;
-                    case "code patches": regionPatch(source, entry, titleId, base, result.notes); break;
+                    case "code patches": regionPatch(source, entry, titleId, product, base); break;
                     case "modpacks": modpacks(source, entry, packName, titleId, result); break;
-                    case "dlc": case "global": if (!source.children(entry.id).isEmpty()) result.notes.add("“" + entry.name + "” was not imported: ExaltDS does not load it from a mod yet."); break;
+                    case "dlc": case "global": if (!source.children(entry.id).isEmpty()) result.notes.add("“" + entry.name + "” was not imported: " + Glass.APP_NAME + " does not load it from a mod yet."); break;
                     default: if (!source.children(entry.id).isEmpty()) left.add(entry.name);
                 }
             } else if (isCodeFile(lower)) base.files.add(new Item(entry, "code/" + lower));
@@ -194,23 +196,37 @@ final class ModLayout {
     }
 
     private static void ipsFolder(ImportPlan.Source source, ImportPlan.Entry folder, Layer layer) throws IOException {
-        for (ImportPlan.Entry entry : source.children(folder.id))
-            if (!entry.directory && entry.name.toLowerCase(Locale.ROOT).endsWith(".ips")) layer.files.add(new Item(entry, "ips/" + entry.name));
+        for (ImportPlan.Entry entry : source.children(folder.id)) {
+            if (entry.directory || !entry.name.toLowerCase(Locale.ROOT).endsWith(".ips")) continue;
+            ImportPlan.safeName(entry.name);
+            layer.files.add(new Item(entry, "ips/" + entry.name));
+        }
     }
 
-    /** A folder of one IPS per region: this game's, as the layer's code.ips. */
-    private static void regionPatch(ImportPlan.Source source, ImportPlan.Entry folder, String titleId, Layer layer, List<String> notes) throws IOException {
+    /**
+     * A folder of one IPS per region: this game's, as the layer's code.ips. One named for the title id wins; else the
+     * one named for the region the game runs as. With that region unknown the import is refused rather than guessed:
+     * another region's patch would make the game crash.
+     */
+    private static void regionPatch(ImportPlan.Source source, ImportPlan.Entry folder, String titleId, String product, Layer layer) throws IOException {
         List<ImportPlan.Entry> files = new ArrayList<>();
         for (ImportPlan.Entry entry : source.children(folder.id)) if (!entry.directory && entry.name.toLowerCase(Locale.ROOT).endsWith(".ips")) files.add(entry);
         if (files.isEmpty()) return;
+        String[] regions = regionNames(product);
         for (ImportPlan.Entry entry : files) {
             String stem = entry.name.substring(0, entry.name.length() - 4).toLowerCase(Locale.ROOT);
-            if (stem.equals(titleId.toLowerCase(Locale.ROOT)) || java.util.Arrays.asList(regionNames(titleId)).contains(stem)) {
+            if (stem.equals(titleId.toLowerCase(Locale.ROOT))) { layer.files.add(new Item(entry, "code/code.ips")); return; }
+        }
+        if (regions == null) throw new IOException("3comp can't tell this game's region, so not which code patch in “" + folder.name + "” is for it. Set the game up again, then import the mod.");
+        for (ImportPlan.Entry entry : files) {
+            String stem = entry.name.substring(0, entry.name.length() - 4).toLowerCase(Locale.ROOT);
+            if (java.util.Arrays.asList(regions).contains(stem)) {
                 layer.files.add(new Item(entry, "code/code.ips"));
                 return;
             }
         }
-        notes.add("The code patch for this game's region is not in “" + folder.name + "”; this mod may not run properly.");
+        // its files without its code changes would be half the mod, which can crash the game
+        throw new IOException("“" + folder.name + "” has no code patch for this game's region (" + regions[0].toUpperCase(Locale.ROOT) + "), so this mod can't be used with it.");
     }
 
     /** Every file below folder, as prefix + its path; PNGs only below textures. */

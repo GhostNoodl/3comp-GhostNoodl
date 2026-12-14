@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use zakuro_common::result::{errors, ResultCode};
 
@@ -113,7 +114,7 @@ pub enum FileBacking {
     /// a file in one of the writable archives, kept on the host.
     Host(PathBuf),
     /// read-only bytes generated in memory.
-    Memory(Vec<u8>),
+    Memory(Arc<Vec<u8>>),
     /// a RomFS with mods over it, and the image it is in.
     Layered(std::sync::Arc<zakuro_fs::layered::Layered>, std::sync::Arc<zakuro_fs::RomImage>),
 }
@@ -161,7 +162,7 @@ impl OpenFile {
         let backing = match &self.backing {
             FileBacking::RomImage { image, offset, size } => SavedBacking::RomImage { image: place(image)?, offset: *offset, size: *size },
             FileBacking::Host(path) => SavedBacking::Host(path.clone()),
-            FileBacking::Memory(bytes) => SavedBacking::Memory(bytes.clone()),
+            FileBacking::Memory(bytes) => SavedBacking::Memory(bytes.as_ref().clone()),
             FileBacking::Layered(layered, image) => SavedBacking::Layered {
                 layered: layers.iter().position(|known| std::sync::Arc::ptr_eq(known, layered))? as u32,
                 image: place(image)?,
@@ -177,7 +178,7 @@ impl SavedFile {
         let backing = match self.backing {
             SavedBacking::RomImage { image, offset, size } => FileBacking::RomImage { image: images.get(image as usize)?.clone(), offset, size },
             SavedBacking::Host(path) => FileBacking::Host(path),
-            SavedBacking::Memory(bytes) => FileBacking::Memory(bytes),
+            SavedBacking::Memory(bytes) => FileBacking::Memory(Arc::new(bytes)),
             SavedBacking::Layered { layered, image } => {
                 FileBacking::Layered(layers.get(layered as usize)?.clone(), images.get(image as usize)?.clone())
             }
@@ -951,10 +952,15 @@ fn file_command(
             buffer.reply(&mut system.memory, command, &[0]);
             true
         }
-        // OpenLinkFile, hand back another session onto the same file.
+        // OpenLinkFile shares the backing, with a file ID closed independently.
         0x080C => {
-            let handle = make_session(system, "FSFile", file_id);
-            buffer.reply_with_handle(&mut system.memory, command, handle);
+            if let Some(file) = system.services.fs.files.get(&file_id).cloned() {
+                let linked = system.services.fs.add_file(file);
+                let handle = make_session(system, "FSFile", linked);
+                buffer.reply_with_handle(&mut system.memory, command, handle);
+            } else {
+                buffer.reply_error(&mut system.memory, command, errors::FS_NOT_FOUND.0);
+            }
             true
         }
         _ => false,
@@ -1133,7 +1139,7 @@ fn open_self_ncch(
         };
         return Some(system.services.fs.add_file(OpenFile {
             path: format!("exefs:/{name}"),
-            backing: FileBacking::Memory(data),
+            backing: FileBacking::Memory(Arc::new(data)),
         }));
     }
 
@@ -1155,7 +1161,7 @@ fn open_system_archive(system: &mut System, path: NcchArchivePath) -> Option<u32
     log::debug!("fs: opened the system's {name} ({} bytes)", data.len());
     Some(system.services.fs.add_file(OpenFile {
         path: format!("nand:/{name}"),
-        backing: FileBacking::Memory(data),
+        backing: FileBacking::Memory(Arc::new(data)),
     }))
 }
 
@@ -1188,7 +1194,7 @@ fn open_ncch_kind(system: &mut System, kind: u32) -> Option<u32> {
             let data = title.exefs_file(".code")?.to_vec();
             Some(system.services.fs.add_file(OpenFile {
                 path: "exefs:/.code".into(),
-                backing: FileBacking::Memory(data),
+                backing: FileBacking::Memory(Arc::new(data)),
             }))
         }
         other => {
@@ -1387,6 +1393,40 @@ mod tests {
         buffer.set(&mut system.memory, 0, Header::new(0x0809, 0, 0).0);
         handle_request(system, Target::service("FSFile".into(), file));
         buffer.get(&mut system.memory, 1)
+    }
+
+    #[test]
+    fn closing_one_file_session_keeps_its_linked_save_open() {
+        let (mut system, buffer) = system_with_thread();
+        let dir = scratch("link");
+        let path = dir.join("save");
+        std::fs::write(&path, b"old").unwrap();
+        let original = open_host_file(&mut system, &path);
+
+        buffer.set(&mut system.memory, 0, Header::new(0x080C, 0, 0).0);
+        handle_request(&mut system, Target::service("FSFile".into(), original));
+        assert_eq!(buffer.get(&mut system.memory, 1), 0);
+        let handle = buffer.get(&mut system.memory, 3);
+        let object = system.kernel.handles.resolve(handle).unwrap();
+        let Some(KObject::ClientSession(session)) = system.kernel.objects.get(object) else {
+            panic!("OpenLinkFile did not return a file session");
+        };
+        assert_eq!(session.service, "FSFile");
+        let linked = session.subhandle;
+
+        buffer.set(&mut system.memory, 0, Header::new(0x0808, 0, 0).0);
+        handle_request(&mut system, Target::service("FSFile".into(), original));
+        assert_eq!(buffer.get(&mut system.memory, 1), 0);
+
+        let written = write(&mut system, &buffer, linked, b"new", WRITE_FLUSH);
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(written, (0, 3));
+        assert_eq!(saved, b"new");
+
+        buffer.set(&mut system.memory, 0, Header::new(0x0808, 0, 0).0);
+        handle_request(&mut system, Target::service("FSFile".into(), linked));
+        assert!(!system.services.fs.files.contains_key(&linked));
     }
 
     /// the host failing a save write (here the file turned into a folder, which no host can

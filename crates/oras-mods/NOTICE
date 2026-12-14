@@ -1,0 +1,20 @@
+oras-mods
+
+src/scene.rs, src/gen6_text.rs and src/battle_buttons.rs are based on PokeDaisy:
+ports to Rust of its Gen 6 scene reading (app/src/main/kotlin/com/pokedaisy/app/n3ds/
+Gen6Reader.kt and the ONE SCREEN layout's rules), a Gen 7 scene reading that follows its
+Sun and Moon reading (its field menu and battle page bytes), and of its Gen 6 text and move reading
+(n3ds/Gen6Text.kt, N3dsLayout.kt), and battle buttons of our own drawing that take from its
+battle corner which buttons there are, where each one's touch goes and the types' colours:
+
+    Based on PokeDaisy by Lidor Itzhari - https://pokedaisy.com
+
+PokeDaisy, Copyright (C) 2026 Lidor Itzhari
+https://pokedaisy.com - source: https://gitlab.com/pokedaisy/pokedaisy
+
+PokeDaisy is free software under the GNU General Public License, version 3,
+with an additional term (GPL version 3, section 7(b)): anyone who conveys it,
+or any work based on it, must preserve the attribution above in this NOTICE
+file, in the work's README, and where the work shows credits or an About
+screen. Those three files are under those terms; a build that includes it is
+conveyed under the GNU GPL version 3. The rest of this crate is MIT.

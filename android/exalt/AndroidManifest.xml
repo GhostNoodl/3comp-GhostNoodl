@@ -2,7 +2,7 @@
      io.github.zakuro.android, so the native bridge's JNI names are shared). The package name stays io.github.exaltds so
      that installs of ExaltDS update in place with their saves. The launcher is the game picker, which starts straight into
      the game when only one is set up; the sidebar holds the rest. -->
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.exaltds" android:versionCode="11" android:versionName="1.1.2">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.exaltds" android:versionCode="12" android:versionName="1.0.0">
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="35" />
     <!-- update checks against GitHub and opt-in diagnostics; installing an update the player accepted -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -12,7 +12,7 @@
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x00403000" android:required="true" />
-    <application android:label="EmblemDS" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:allowBackup="false" android:extractNativeLibs="true" android:isGame="true" android:theme="@style/Theme.ExaltDS" android:hasCode="true">
+    <application android:label="3comp" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:allowBackup="false" android:extractNativeLibs="true" android:isGame="true" android:theme="@style/Theme.ExaltDS" android:hasCode="true">
         <profileable android:shell="true" />
         <activity android:name="io.github.zakuro.android.GamePicker" android:exported="true" android:launchMode="singleTask" android:screenOrientation="user" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
             <intent-filter>
@@ -26,7 +26,8 @@
         </provider>
         <receiver android:name="io.github.zakuro.android.DebugSettings" android:exported="true" android:permission="android.permission.DUMP" />
         <service android:name="io.github.zakuro.android.GameWarmup" android:exported="false" android:process=":game" />
-        <activity android:name="io.github.zakuro.android.Game" android:exported="false" android:launchMode="singleTask" android:process=":game" android:screenOrientation="sensorLandscape" android:configChanges="orientation|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density" >
+        <service android:name="io.github.zakuro.android.ShaderPrecompile$Worker" android:exported="false" android:process=":shaders" />
+        <activity android:name="io.github.zakuro.android.Game" android:exported="false" android:launchMode="singleTask" android:process=":game" android:screenOrientation="sensorLandscape" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|fontWeightAdjustment|locale|layoutDirection|grammaticalGender|touchscreen|colorMode" >
             <meta-data android:name="android.app.lib_name" android:value="zakuro_android" />
         </activity>
     </application>

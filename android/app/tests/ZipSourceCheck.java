@@ -468,7 +468,7 @@ public final class ZipSourceCheck {
             ImportPlan.Entry root = source.children(ZipSource.ROOT).get(0);
             check(Arrays.equals(all(source.openFile(child(source, root.id, "UI.zip").id)), ui), "deflated entry unpacked to a file of its own");
             check(Arrays.equals(all(source.openFile(child(source, root.id, "Fonts.zip").id)), fonts), "stored entry copied to a file of its own");
-            check(ModLayout.detect(source, root, "pack", TITLE) == null, "a folder of ZIPs is not a mod");
+            check(ModLayout.detect(source, root, "pack", TITLE, null) == null, "a folder of ZIPs is not a mod");
             check(ImportPlan.texturePack(source, root.id, TITLE).files.size() == 1, "without opening the inner ZIPs only the loose picture is found (the old silent part-import)");
             try (NestedZipSource nested = new NestedZipSource(source, temp.toFile())) {
                 ImportPlan.Entry wrapped = NestedZipSource.wrap(root);
@@ -547,7 +547,7 @@ public final class ZipSourceCheck {
             try (NestedZipSource nested = new NestedZipSource(source, temp.toFile())) {
                 ImportPlan.Entry root = new ImportPlan.Entry(zip != null ? ZipSource.ROOT : path.toString(), path.getFileName().toString(), true, -1);
                 if (zip != null) { List<ImportPlan.Entry> top = zip.children(ZipSource.ROOT); if (top.size() == 1 && top.get(0).directory) root = top.get(0); }
-                check(ModLayout.detect(source, root, "pack", TITLE) == null, file + " read as a mod");
+                check(ModLayout.detect(source, root, "pack", TITLE, null) == null, file + " read as a mod");
                 ImportPlan plan = ImportPlan.texturePack(nested, NestedZipSource.wrap(root).id, TITLE);
                 int clashes = 0; Map<String, Integer> from = new TreeMap<>();
                 for (String path2 : destinations(plan)) {

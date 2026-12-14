@@ -6,6 +6,7 @@ pub const ICON_SIZE: usize = 48;
 
 /// what a title's icon file (the ExeFS "icon") says about it.
 pub struct Smdh {
+    /// the long title (the full name, "The Legend of Zelda: A Link Between Worlds"), else the short one.
     pub name: String,
     pub publisher: String,
     /// RGBA, ICON_SIZE square.
@@ -25,11 +26,13 @@ impl Smdh {
         if data.get(..4)? != b"SMDH" || data.len() < Self::LARGE_ICON + ICON_SIZE * ICON_SIZE * 2 {
             return None;
         }
-        // English, or the first language that has a name
+        // English, or the first language that has a name. The short title can be a series name alone ("The
+        // Legend of Zelda"), so the long one names the game.
         let title = |language: usize| {
             let at = Self::TITLES + language * Self::TITLE_SIZE;
             let text = |offset: usize, size: usize| utf16(&data[at + offset..at + offset + size]);
-            (text(0, 0x80), text(0x180, 0x80))
+            let (short, long) = (text(0, 0x80), text(0x80, 0x100));
+            (if long.is_empty() { short } else { long }, text(0x180, 0x80))
         };
         let (name, publisher) = std::iter::once(Self::ENGLISH)
             .chain(0..16)
@@ -96,6 +99,20 @@ mod tests {
         let smdh = Smdh::parse(&data).unwrap();
         assert_eq!(smdh.name, "Pokémon Alpha Sapphire");
         assert_eq!(smdh.publisher, "Nintendo");
+    }
+
+    #[test]
+    fn the_long_title_names_the_game() {
+        let mut data = vec![0u8; 0x36C0];
+        data[..4].copy_from_slice(b"SMDH");
+        let put = |data: &mut Vec<u8>, at: usize, text: &str| {
+            for (i, unit) in text.encode_utf16().enumerate() {
+                data[at + i * 2..at + i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+            }
+        };
+        put(&mut data, 0x208, "The Legend of Zelda");
+        put(&mut data, 0x208 + 0x80, "The Legend of Zelda:\nA Link Between Worlds");
+        assert_eq!(Smdh::parse(&data).unwrap().name, "The Legend of Zelda: A Link Between Worlds");
     }
 
     #[test]

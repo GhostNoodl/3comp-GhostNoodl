@@ -99,6 +99,13 @@ final class StorageDialog {
                 items.add(new Item(old, "Previous " + old.getName().substring(0, old.getName().indexOf(".previous-")) + ": " + game, "A file this game used before it was last replaced.", null));
         }
         for (File dir : children(staging, UUID, true)) items.add(new Item(dir, "Unfinished import", "Files left behind by an import or replacement that did not finish.", null));
+        // ExaltSetup.codeCache
+        for (File dir : children(new File(root, "code-cache"), "[0-9A-F]{16}", true)) {
+            EmblemGames.Entry entry = EmblemGames.entry(dir.getName());
+            items.add(new Item(dir, "Kept build files: " + (entry != null ? entry.name : dir.getName()),
+                    "This game's compiled code from its last build, kept so that after an update of 3comp only what changed is compiled again.",
+                    "Without them, the game's next code update compiles the whole game again (up to 15 minutes)."));
+        }
         return items;
     }
 
@@ -160,7 +167,7 @@ final class StorageDialog {
             List<Item> items = null; String problem = null;
             try { items = scan(launcher.getFilesDir()); } catch (Exception e) { problem = e.getMessage(); }
             List<Item> found = items; String failure = problem;
-            launcher.runOnUiThread(() -> { if (!launcher.isFinishing()) list(launcher, found, failure); });
+            launcher.runOnUiThread(() -> { if (!launcher.isFinishing() && !launcher.isDestroyed()) list(launcher, found, failure); });
         }, "storage-scan").start();
     }
 
@@ -199,7 +206,7 @@ final class StorageDialog {
             try { delete(launcher.getFilesDir(), item.file, () -> blockedReason(launcher)); } catch (Exception e) { problem = e.getMessage(); }
             String failure = problem;
             launcher.runOnUiThread(() -> {
-                if (launcher.isFinishing()) return;
+                if (launcher.isFinishing() || launcher.isDestroyed()) return;
                 Toast.makeText(launcher, failure == null ? "Deleted. " + size(item.bytes) + " freed." : failure, Toast.LENGTH_LONG).show();
                 show(launcher);
             });

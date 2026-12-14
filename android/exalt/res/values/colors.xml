@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="exalt_navy">#0A0F22</color>
+    <!-- the front end's ground before its page draws (Glass.Look); values-night holds the dark one -->
+    <color name="exalt_ground">#DCE6F3</color>
 </resources>

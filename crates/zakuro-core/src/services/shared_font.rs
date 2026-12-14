@@ -389,9 +389,20 @@ fn font_candidates() -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+/// where Android keeps Noto's CJK font, whose first face is the Japanese one.
+/// without it the stand-in falls back to the bitmap font, which is blocky
+/// beside the console's own.
+#[cfg(target_os = "android")]
+fn font_candidates() -> Vec<std::path::PathBuf> {
+    ["NotoSansCJK-Regular.ttc", "NotoSansCJK-Medium.ttc", "NotoSansCJKjp-Regular.otf", "NotoSansJP-Regular.otf"]
+        .iter()
+        .map(|name| std::path::Path::new("/system/fonts").join(name))
+        .collect()
+}
+
 /// where Linux distributions put Noto's fonts for Japanese, the medium
 /// weight nearest the console's, or else the font fontconfig picks.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 fn font_candidates() -> Vec<std::path::PathBuf> {
     let folders = ["/usr/share/fonts/noto-cjk", "/usr/share/fonts/opentype/noto", "/usr/share/fonts/google-noto-cjk", "/usr/share/fonts/noto"];
     let mut paths: Vec<std::path::PathBuf> = ["NotoSansCJK-Medium.ttc", "NotoSansCJK-Regular.ttc", "NotoSansCJK-Bold.ttc"]

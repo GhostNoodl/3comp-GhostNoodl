@@ -25,9 +25,9 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * ExaltDS updates from its newest GitHub release (the repository named by res/values/exalt.xml's exalt_repo). The check
+ * 3comp updates from its newest GitHub release (the repository named by res/values/exalt.xml's exalt_repo). The check
  * asks GitHub's public API for the latest release and nothing else; the APK is only downloaded after the player says
- * yes. The release must carry exactly one APK named for its tag (ExaltDS-v<version>.apk or EmblemDS-v<version>.apk) and
+ * yes. The release must carry the APK named for its tag (3comp-v<version>.apk) and
  * notes that give its SHA-256; a release without them is refused, never installed unchecked. The download must match that
  * size and SHA-256, be this app's package and carry a higher version code; Android then installs it only if it is
  * signed with the same key as the installed app.
@@ -50,8 +50,11 @@ final class ExaltUpdater {
         Asset(String name, String url, long size) { this.name = name; this.url = url; this.size = size; }
     }
 
-    /** The app's names, old and new: a release's APK is <name>-v<version>.apk. */
-    private static final String[] APK_NAMES = {"ExaltDS", "EmblemDS"};
+    /**
+     * A release's APK is 3comp-v<version>.apk. Copies under the app's earlier names are for EmblemDS and ExaltDS, which
+     * ask their own repositories and accept only those names.
+     */
+    private static final String APK_NAME = "3comp";
     /** The release this app refused after its download matched: tag, SHA-256 and reason on three lines (Exalt.prefs). */
     private static final String REFUSED = "update_refused";
     private static final Pattern SHA256 = Pattern.compile("(?i)sha-?256\\W{0,6}([0-9a-f]{64})");
@@ -115,21 +118,16 @@ final class ExaltUpdater {
     /** A downloaded APK that is the release's file but can't update this app; the same file always would be refused. */
     private static final class Refused extends IOException { Refused(String reason) { super(reason); } }
 
-    /** The release's APK: exactly one asset named <app>-v<version>.apk for this tag, served from this repository's releases. */
+    /** The release's APK: the asset named 3comp-v<version>.apk for this tag, served from this repository's releases. */
     static Asset apkAsset(String tag, java.util.List<Asset> assets, String downloads) throws IOException {
-        String version = tag.startsWith("v") ? tag.substring(1) : tag;
-        java.util.List<String> wanted = new java.util.ArrayList<>();
-        for (String app : APK_NAMES) wanted.add(app + "-v" + version + ".apk");
-        Asset found = null;
+        String wanted = APK_NAME + "-v" + (tag.startsWith("v") ? tag.substring(1) : tag) + ".apk";
         for (Asset a : assets) {
-            if (!wanted.contains(a.name)) continue;
+            if (!wanted.equals(a.name)) continue;
             if (!a.url.startsWith(downloads)) throw new IOException(tag + " can't be installed: " + a.name + " is not served from this app's releases (" + a.url + ")");
-            if (found != null) throw new IOException(tag + " can't be installed: it has two APKs, " + found.name + " and " + a.name);
-            found = a;
+            if (a.size <= 0) throw new IOException(tag + " can't be installed: GitHub gives no size for " + a.name);
+            return a;
         }
-        if (found == null) throw new IOException(tag + " can't be installed: it has no " + String.join(" or ", wanted));
-        if (found.size <= 0) throw new IOException(tag + " can't be installed: GitHub gives no size for " + found.name);
-        return found;
+        throw new IOException(tag + " can't be installed: it has no " + wanted);
     }
 
     /** The SHA-256 the release notes give ("SHA-256: <hex>"), lower case; null when they give none. Two different ones are an error. */
@@ -260,23 +258,32 @@ final class ExaltUpdater {
                     int status = result.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
                     if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
                         @SuppressWarnings("deprecation") Intent confirm = result.getParcelableExtra(Intent.EXTRA_INTENT);
-                        if (confirm != null) try { ctx.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); } catch (Exception e) { finish(ctx, "the install prompt could not open"); }
+                        if (confirm == null) finish("the installer did not provide a confirmation prompt");
+                        else try { ctx.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
+                        catch (RuntimeException e) { finish("the install prompt could not open: " + e.getMessage()); }
                         return;
                     }
-                    finish(ctx, status == PackageInstaller.STATUS_SUCCESS ? null : String.valueOf(result.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)));
+                    finish(status == PackageInstaller.STATUS_SUCCESS ? null : String.valueOf(result.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)));
                 }
-                private void finish(Context ctx, String error) {
-                    try { ctx.unregisterReceiver(this); } catch (Exception ignored) { }
+                private void finish(String error) {
+                    app.unregisterReceiver(this);
                     done.accept(error);
                 }
             };
-            app.registerReceiver(receiver, new IntentFilter(RESULT), 4 /* Context.RECEIVER_NOT_EXPORTED */);
-            PendingIntent pending = PendingIntent.getBroadcast(app, id, new Intent(RESULT).setPackage(app.getPackageName()),
-                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
-            session.commit(pending.getIntentSender());
+            // Android ignores the not-exported flag before API 33, so the action itself must be one no other app can guess.
+            String action = RESULT + "." + java.util.UUID.randomUUID();
+            app.registerReceiver(receiver, new IntentFilter(action), 4 /* Context.RECEIVER_NOT_EXPORTED */);
+            try {
+                PendingIntent pending = PendingIntent.getBroadcast(app, id, new Intent(action).setPackage(app.getPackageName()),
+                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
+                session.commit(pending.getIntentSender());
+            } catch (RuntimeException e) {
+                try { app.unregisterReceiver(receiver); } catch (RuntimeException cleanup) { e.addSuppressed(cleanup); }
+                throw e;
+            }
         } catch (IOException | RuntimeException e) {
-            try { installer.abandonSession(id); } catch (Exception ignored) { }
-            throw e instanceof IOException ? (IOException) e : new IOException(e.getMessage());
+            try { installer.abandonSession(id); } catch (RuntimeException cleanup) { e.addSuppressed(cleanup); }
+            throw e instanceof IOException ? (IOException) e : new IOException(e.getMessage(), e);
         }
     }
 
@@ -284,7 +291,7 @@ final class ExaltUpdater {
         HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
         conn.setConnectTimeout(15000);
         conn.setReadTimeout(30000);
-        conn.setRequestProperty("User-Agent", "ExaltDS");
+        conn.setRequestProperty("User-Agent", Glass.APP_NAME);
         conn.setRequestProperty("Accept", accept);
         int code = conn.getResponseCode();
         if (code != 200) {

@@ -10,12 +10,14 @@ mod pattern;
 pub mod proctex;
 pub mod fog;
 pub mod format;
+mod frame_skip;
 mod interpolation;
 pub mod lighting;
 pub mod movie;
 pub mod pack;
 pub mod raster;
 pub mod registers;
+mod bottom_layer;
 pub mod renderer;
 pub mod shader;
 pub mod state;
@@ -23,9 +25,10 @@ pub mod tev;
 pub mod texture;
 
 use format::ColorFormat;
+pub use bottom_layer::bottom_scale;
 pub use interpolation::Matches;
 use registers::*;
-pub use backend::{layout, place, GpuScreen, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, Shown, Stereo, StereoMode, Viewport};
+pub use backend::{layout, place, GpuScreen, Overlay, Panel, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, Shown, Stereo, StereoMode, Viewport};
 pub use renderer::{DrawCall, Renderer, RendererKind, SoftwareRenderer};
 #[cfg(feature = "vulkan")]
 pub use device::SharedDevice;
@@ -34,9 +37,38 @@ pub use device::SharedDevice;
 /// 1 leaves out alpha-tested draws, 2 drops depth at the end of each render pass,
 /// 4 leaves out blended draws, 8 leaves out every draw with a depth buffer. render passes,
 /// barriers and staging stay as they are, only the draw calls go.
+/// bit 20 keeps twin draws on the uniform and shader path.
+/// bit 23 forces immediate standalone whole-surface fills instead of attachment clears.
 pub static EXPERIMENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 #[cfg(feature = "vulkan")]
 pub use raster::hardware::{take_caller_stats, take_wait_stats};
+#[cfg(feature = "vulkan")]
+pub use raster::hardware::precompile;
+
+/// twin draws since last taken: blended CPU outputs, then shader redraws.
+static TWIN_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// takes and clears the twin draw counters for the runtime's frame log.
+/// why twin draws were not blended since last taken: a changed component held at the frame's value, no sample
+/// of the frame before's match, none of this draw, and samples that don't line up.
+pub(crate) static TWIN_WHY: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// which check of the samples failed: geometry stage, indexed, vertex count, index bytes, order, first/width,
+/// topology, outputs, shaded count, blend (non-finite or degenerate), another pass of the mesh shaded (Interpolation::prepare_twin).
+pub(crate) static TWIN_MISMATCH: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+
+pub fn take_twin_mismatches() -> [u64; 11] {
+    TWIN_MISMATCH.each_ref().map(|count| count.swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+pub fn take_twin_reasons() -> [u64; 4] {
+    TWIN_WHY.each_ref().map(|count| count.swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+pub fn take_twin_stats() -> (u64, u64) {
+    let [blends, fallbacks] = TWIN_STATS.each_ref().map(|count| count.swap(0, std::sync::atomic::Ordering::Relaxed));
+    (blends, fallbacks)
+}
 
 /// shader work since start, GPU pipelines and CPU vertex programs compiled;
 /// the hitch line and the HUD each report the change since they last looked.
@@ -160,6 +192,11 @@ impl FramebufferConfig {
         ColorFormat::from_raw(self.format & 7)
     }
 
+    /// whether an address is one of the two buffers the left eye's picture is shown from.
+    pub fn is_left_buffer(&self, addr: u32) -> bool {
+        addr != 0 && (addr == self.address_a_left || addr == self.address_b_left)
+    }
+
     /// whether an address is one of the right eye's two buffers, apart from
     /// the left eye's.
     pub fn is_right_buffer(&self, addr: u32) -> bool {
@@ -267,6 +304,8 @@ pub struct Gpu {
     squeezed: Vec<(u32, u32)>,
     /// see set_held, kept for a renderer made later.
     held: Vec<(u32, u32, u32)>,
+    /// see set_dead_colors, kept for a renderer made later.
+    dead_colors: Vec<u32>,
     fixed_attribute_words: usize,
     /// vertices sent through the same registers in immediate mode.
     immediate: Immediate,
@@ -281,6 +320,8 @@ pub struct Gpu {
     /// copy the left picture there every frame even with the 3D off, a whole
     /// screen at the render scale for nothing.
     pub right_eye_shown: bool,
+
+    frame_skip: frame_skip::FrameSkip,
 
     /// counters for the diagnostics overlay.
     pub command_lists: u64,
@@ -304,6 +345,10 @@ pub struct Gpu {
     /// the vertex work of each draw the walk ahead got to, in order, none
     /// for one it handed out nothing for.
     ahead: std::collections::VecDeque<Option<raster::Handed>>,
+    /// the bottom screen drawn as its buttons alone, see bottom_layer.
+    bottom_layer: bottom_layer::BottomLayer,
+    /// see set_half_res_bottom, kept for a renderer made later.
+    half_res_bottom: bool,
 }
 
 /// number of external register words we track (0x1EF00000..0x1EF04000).
@@ -329,11 +374,13 @@ impl Gpu {
             tone: None,
             squeezed: Vec::new(),
             held: Vec::new(),
+            dead_colors: Vec::new(),
             fixed_attribute_words: 0,
             immediate: Immediate::default(),
             pending_jump: None,
             framebuffers: [FramebufferConfig::default(); 2],
             right_eye_shown: true,
+            frame_skip: frame_skip::FrameSkip::default(),
             command_lists: 0,
             draw_calls: 0,
             fills: 0,
@@ -345,7 +392,61 @@ impl Gpu {
             scout: None,
             scouting: false,
             ahead: std::collections::VecDeque::new(),
+            bottom_layer: bottom_layer::BottomLayer::default(),
+            half_res_bottom: false,
         }
+    }
+
+    /// draws the bottom screen as its buttons alone on transparency from the next picture on, or
+    /// as the title draws it (bottom_layer). only the GPU that shows the screens itself keeps the
+    /// transparency; a frontend shows the layer once bottom_layer_ready says a picture has it.
+    pub fn set_bottom_layer(&mut self, on: bool) {
+        if self.bottom_layer.on != on {
+            self.bottom_layer.on = on;
+            self.bottom_layer.ready = false;
+        }
+    }
+
+    /// whether the bottom screen shows a picture drawn as its buttons alone, alpha kept.
+    pub fn bottom_layer_ready(&self) -> bool {
+        self.bottom_layer.on && self.bottom_layer.ready
+    }
+
+    /// readies a draw for the bottom screen's buffer: tells the renderer whether it draws there,
+    /// for half_res_bottom, and patches its registers for the bottom layer while the layer is on,
+    /// giving back what to restore.
+    /// Leaves `skipped_per_drawn` of the game's pictures undrawn after each one drawn (0: all drawn), for fast
+    /// forward on a host GPU that can't draw them all. Only state is kept up for those: registers, shaders, tables.
+    pub fn set_frame_skip(&mut self, skipped_per_drawn: u32) {
+        self.frame_skip.set(skipped_per_drawn);
+    }
+
+    /// Whether the draw the registers describe is left out (see set_frame_skip).
+    fn skips_draw<M: GpuMemory>(&mut self, memory: &M) -> bool {
+        let target = (self.internal[REG_COLOR_BUFFER_ADDRESS] & 0x0FFF_FFFF) << 3;
+        self.frame_skip.skips_draw(memory.translate(target))
+    }
+
+    fn prepare_bottom_draw<M: GpuMemory>(&mut self, memory: &M) -> Option<bottom_layer::Saved> {
+        let bottom = (self.half_res_bottom || self.bottom_layer.on) && self.draws_bottom_screen(memory);
+        self.resources.set_bottom_draw(bottom && self.half_res_bottom);
+        if !(bottom && self.bottom_layer.on) {
+            return None;
+        }
+        let layer = &mut self.bottom_layer;
+        layer.patched = true;
+        Some(bottom_layer::patch(&mut self.internal, &mut layer.drew_button))
+    }
+
+    /// whether the next draw goes into the bottom screen's buffer, by the route the bottom
+    /// screen's picture takes rather than by title: its colour buffer holds where the last
+    /// transfer to the bottom screen read, and its viewport is the bottom screen's.
+    fn draws_bottom_screen<M: GpuMemory>(&self, memory: &M) -> bool {
+        let Some(target) = self.bottom_layer.target else { return false };
+        let raw = (self.internal[REG_COLOR_BUFFER_ADDRESS] & 0x0FFF_FFFF) << 3;
+        // the buffer can hold the top screen's 2D too: only draws shaped like the bottom screen
+        bottom_layer::holds(memory.translate(raw), self.internal[REG_FRAMEBUFFER_DIMENSIONS], target)
+            && raster::viewport(&self.internal).is_some_and(|(_, _, width, height)| bottom_layer::bottom_shaped(width, height))
     }
 
     // -- external registers -------------------------------------------------
@@ -407,6 +508,13 @@ impl Gpu {
             1 => LCD_BOTTOM_BASE,
             _ => return,
         };
+        if screen == 0 {
+            self.frame_skip.top_swapped();
+        }
+        // the picture meant for this buffer was left undrawn: the screen stays on the one it shows
+        if self.frame_skip.holds_no_picture(left) {
+            return;
+        }
         let (left_offset, right_offset) = if active == 0 {
             (LCD_FB_A_LEFT, LCD_FB_A_RIGHT)
         } else {
@@ -439,6 +547,11 @@ impl Gpu {
         width: u32,
     ) {
         if end <= start {
+            return;
+        }
+        // a picture left undrawn clears nothing: a screen can show the buffer the last picture was drawn into as
+        // it is, with no copy made, and would show the clear
+        if self.frame_skip.skipping() {
             return;
         }
         let length = (end - start) as usize;
@@ -505,6 +618,10 @@ impl Gpu {
             log::debug!("display transfer into the right eye's buffer 0x{output_paddr:08X} left out, nothing shows it");
             return;
         }
+        let top = self.framebuffers[0].is_left_buffer(output_paddr);
+        if self.frame_skip.skips_transfer(memory.translate(input_paddr), output_paddr, top) {
+            return;
+        }
         let input_width = input_dimensions & 0xFFFF;
         let input_height = input_dimensions >> 16;
 
@@ -560,6 +677,16 @@ impl Gpu {
             if output_tiled { "tiled" } else { "linear" },
         );
 
+        // the bottom screen's buffer, and whether this picture of it is the bottom layer's
+        let to_bottom = bottom_layer::feeds_bottom_screen(output_width, output_height, output_tiled);
+        let layer = &mut self.bottom_layer;
+        let keep_alpha = to_bottom && layer.on && layer.patched;
+        if to_bottom {
+            layer.target = Some(input_base);
+            layer.drew_button = false;
+            layer.patched = false;
+            layer.ready = false;
+        }
         // what the host GPU drew it transfers itself, keeping the output
         #[cfg(feature = "vulkan")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
@@ -576,17 +703,21 @@ impl Gpu {
                 output_tiled,
                 input_format,
                 output_format,
+                keep_alpha,
             };
             match hardware.display_transfer(memory, &transfer) {
                 Ok(true) => {
                     log::debug!("display transfer from 0x{input_paddr:08X} on the GPU");
                     self.transfers += 1;
+                    self.bottom_layer.ready = keep_alpha;
                     return;
                 }
                 Ok(false) => log::debug!("display transfer from 0x{input_paddr:08X} on the CPU"),
                 Err(error) => log::error!("the GPU could not transfer a buffer, {error}"),
             }
         }
+        #[cfg(not(feature = "vulkan"))]
+        let _ = keep_alpha;
         // four bytes a pixel covers every format either side uses
         self.sync_memory(memory, input_base, input_width * input_height * 4);
         self.sync_memory(memory, output_base, output_width * output_height * 4);
@@ -842,7 +973,8 @@ impl Gpu {
     ) {
         let start = std::time::Instant::now();
         self.resources.textures.begin_list();
-        if self.resources.hands_out() && memory.writes().is_some() {
+        // a picture left undrawn takes no vertex work ahead either
+        if self.resources.hands_out() && memory.writes().is_some() && !self.frame_skip.skipping() {
             self.scout(memory, paddr, size);
         }
         self.run_command_list(memory, renderer, paddr, size);
@@ -903,7 +1035,9 @@ impl Gpu {
         };
         hardware.set_squeezed(self.squeezed.clone());
         hardware.set_held(self.held.clone());
+        hardware.set_dead_colors(self.dead_colors.clone());
         let scale = hardware.set_scale(scale);
+        hardware.set_half_bottom(self.half_res_bottom)?;
         let shaded = if hardware.shades() { "" } else { ", vertices shaded on the CPU," };
         let direct = if hardware.direct() { ", shown straight from the GPU," } else { "" };
         let name = format!("{} at {scale}x{shaded}{direct}", hardware.name());
@@ -957,6 +1091,16 @@ impl Gpu {
         self.held = regions;
     }
 
+    /// the depth buffers, by address, over which color the GPU drew is dead once they are looked
+    /// up, see enhancements::dead_colors.
+    pub fn set_dead_colors(&mut self, depth_buffers: Vec<u32>) {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            hardware.set_dead_colors(depth_buffers.clone());
+        }
+        self.dead_colors = depth_buffers;
+    }
+
     pub fn set_tone(&mut self, tone: Option<ToneCopy>) {
         self.tone = tone;
     }
@@ -1002,6 +1146,18 @@ impl Gpu {
     /// whether frame interpolation is on.
     pub fn interpolates(&self) -> bool {
         self.interpolation.is_some()
+    }
+
+    /// draws the bottom screen at half the resolution where that is 2x or 4x, see
+    /// raster::hardware::bottom_scale, or at the whole one.
+    pub fn set_half_res_bottom(&mut self, on: bool) {
+        self.half_res_bottom = on;
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            if let Err(error) = hardware.set_half_bottom(on) {
+                log::error!("the GPU could not bring the bottom screen back to the whole resolution, {error}");
+            }
+        }
     }
 
     /// draws the pictures in between from the next draw on, while the
@@ -1398,11 +1554,16 @@ impl Gpu {
             self.ahead.push_back(handed);
             return;
         }
+        if self.skips_draw(memory) {
+            self.ahead.pop_front();
+            return;
+        }
         self.draw_calls += 1;
         renderer.draw(DrawCall {
             indexed,
             registers: &self.internal,
         });
+        let layer = self.prepare_bottom_draw(memory);
         self.prepare_shaders();
         let handed = self.ahead.pop_front().flatten();
         if let Some(handed) = &handed {
@@ -1416,19 +1577,21 @@ impl Gpu {
             None => None,
         };
         self.resources.set_pass(if between.is_some() { raster::Pass::Twinned } else { raster::Pass::Real });
-        let vertices = raster::draw(
-            &self.internal,
-            &self.vertex_shader,
-            &self.geometry_shader,
-            &self.fixed_attributes,
-            memory,
-            &mut self.resources,
-            indexed,
-            handed,
-        );
-        if let Some(mut between) = between {
-            self.swap_uniforms(&mut between);
-            self.resources.set_pass(raster::Pass::Twin);
+        let capture = self.interpolation.is_some() && EXPERIMENT.load(std::sync::atomic::Ordering::Relaxed) & (1 << 20) == 0;
+        let mut sample = None;
+        let vertices = if capture {
+            raster::draw_with_sample::<M, true>(
+                &self.internal,
+                &self.vertex_shader,
+                &self.geometry_shader,
+                &self.fixed_attributes,
+                memory,
+                &mut self.resources,
+                indexed,
+                handed,
+                Some(&mut sample),
+            )
+        } else {
             raster::draw(
                 &self.internal,
                 &self.vertex_shader,
@@ -1437,15 +1600,43 @@ impl Gpu {
                 memory,
                 &mut self.resources,
                 indexed,
-                None,
-            );
-            self.swap_uniforms(&mut between);
+                handed,
+            )
+        };
+        if let Some(interpolation) = &mut self.interpolation {
+            interpolation.record(sample);
+        }
+        if let Some(mut between) = between {
+            self.resources.set_pass(raster::Pass::Twin);
+            let prepared = if capture { self.interpolation.as_mut().and_then(|interpolation| interpolation.prepare_twin(&self.internal)) } else { None };
+            if let Some(prepared) = prepared {
+                raster::draw_prepared(&self.internal, memory, &mut self.resources, &prepared);
+                self.interpolation.as_mut().unwrap().recycle_twin(prepared);
+                TWIN_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.swap_uniforms(&mut between);
+                raster::draw(
+                    &self.internal,
+                    &self.vertex_shader,
+                    &self.geometry_shader,
+                    &self.fixed_attributes,
+                    memory,
+                    &mut self.resources,
+                    indexed,
+                    None,
+                );
+                self.swap_uniforms(&mut between);
+                TWIN_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if let Some(interpolation) = &mut self.interpolation {
                 interpolation.give_back(between);
             }
         }
         self.resources.set_pass(raster::Pass::Real);
         self.vertices_drawn += vertices as u64;
+        if let Some(saved) = layer {
+            bottom_layer::restore(&mut self.internal, saved);
+        }
     }
 
     /// trades the vertex shader's float uniforms for the ones given, the
@@ -1462,9 +1653,13 @@ impl Gpu {
             // the real walk draws them, nothing is handed out for them
             return;
         }
+        if self.skips_draw(memory) {
+            return;
+        }
         self.draw_calls += 1;
         self.vertices_drawn += vertices.len() as u64;
         self.prepare_shaders();
+        let layer = self.prepare_bottom_draw(memory);
         raster::draw_immediate(
             &self.internal,
             &self.vertex_shader,
@@ -1473,6 +1668,9 @@ impl Gpu {
             &mut self.resources,
             &vertices,
         );
+        if let Some(saved) = layer {
+            bottom_layer::restore(&mut self.internal, saved);
+        }
     }
 
     fn write_internal<M: GpuMemory>(

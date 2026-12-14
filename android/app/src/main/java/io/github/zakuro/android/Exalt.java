@@ -25,10 +25,9 @@ final class Exalt {
     static final String PACKAGE = "io.github.exaltds";
     static boolean is(Context c) { return PACKAGE.equals(c.getPackageName()); }
 
-    // ---- colours: Chrom's navy and the Exalt's gold ----
-    static final int PANEL_TOP = 0xF7152044, PANEL_BOTTOM = 0xF70A0F22;
-    static final int GOLD = 0xFFE2B455, GOLD_SOFT = 0x66E2B455, BLUE = 0xFF3D63C8;
-    static final int FOCUS = 0xFF223463, PRESS = 0xFF2D4482, INK = 0xFFFFFFFF, MUTED = 0xFFAFB9D6, DANGER = 0xFFFF8A94;
+    // ---- colours of the performance overlay, drawn over the game (the screens' colours are Glass.Look's) ----
+    static final int GOLD = 0xFFE2B455, GOLD_SOFT = 0x66E2B455;
+    static final int INK = 0xFFFFFFFF, MUTED = 0xFFAFB9D6, DANGER = 0xFFFF8A94;
 
     // ---- the top screen's width with and without 16:9 (the names are per game, EmblemGames.Entry) ----
     static final float WIDE_TOP = 426.66666f, NARROW_TOP = 400f;
@@ -48,9 +47,10 @@ final class Exalt {
     static final class Layer {
         final String name; final boolean on;
         Layer(String name, boolean on) { this.name = name; this.on = on; }
-        boolean feet() { return name.toLowerCase(Locale.ROOT).contains("feet"); }
+        // setup's own layers by their exact names: a player's "Better Feet" is theirs, and setup deletes and remakes its own
+        boolean feet() { return name.equalsIgnoreCase(ExaltSetup.FEET); }
         /** the Naga's Tear layer (tools/naga-tear in Awakening-Port): its scripts add the world-map introduction */
-        boolean naga() { return name.toLowerCase(Locale.ROOT).contains("naga"); }
+        boolean naga() { return name.equalsIgnoreCase(ExaltSetup.NAGA); }
     }
 
     static List<Layer> list(Context c, String id) {
@@ -63,9 +63,24 @@ final class Exalt {
     }
 
     static void setOn(Context c, String id, String name, boolean on) {
-        Set<String> off = new HashSet<>(prefs(c).getStringSet(id + ".mods_off", Collections.emptySet()));
-        if (on) off.remove(name); else off.add(name);
-        prefs(c).edit().putStringSet(id + ".mods_off", off).commit();
+        synchronized (GameImport.POINTER_LOCK) {
+            try { markLayersDirty(layers(c, id)); }
+            catch (IOException e) { throw new IllegalStateException("Could not mark mods for staging: " + e.getMessage(), e); }
+            Set<String> off = new HashSet<>(prefs(c).getStringSet(id + ".mods_off", Collections.emptySet()));
+            if (on) off.remove(name); else off.add(name);
+            if (!prefs(c).edit().putStringSet(id + ".mods_off", off).commit())
+                throw new IllegalStateException("Could not save mod switches.");
+        }
+    }
+
+    private static File dirtyLayers(File home) { return new File(home, ".needs-staging"); }
+
+    static boolean layersDirty(File home) { return dirtyLayers(home).exists(); }
+
+    private static void markLayersDirty(File home) throws IOException {
+        GameImport.mkdir(home);
+        File dirty = dirtyLayers(home);
+        if (!dirty.createNewFile() && !dirty.isFile()) throw new IOException("Cannot mark the mods folder for staging.");
     }
 
     static Layer feet(Context c, String id) {
@@ -102,59 +117,101 @@ final class Exalt {
      * game's code library (title.so) is built from them, so they change together (ExaltSetup.rebuild).
      */
     static void apply(Context c, String id, boolean withCode) throws Exception {
-        File version = GameImport.active(c, id), parent = GameImport.modsDir(version, id);
-        GameImport.mkdir(parent);
         synchronized (GameImport.POINTER_LOCK) {
+            File parent = GameImport.modsDir(GameImport.active(c, id), id), home = layers(c, id);
+            GameImport.mkdir(parent);
             adopt(c, id, new File(parent, "romfs"));
-            stage(c, id, parent, withCode);
+            stageLayers(home, list(c, id), parent, withCode);
         }
     }
 
-    /** Links the switched-on layers into the mods folder parent (the game's, or a build's own). */
-    static void stage(Context c, String id, File parent, boolean withCode) throws IOException {
-        for (String tree : new String[]{"romfs", "romfs_ext"}) {
-            File live = new File(parent, tree), fresh = new File(parent, tree + ".exalt-new"), old = new File(parent, tree + ".exalt-old");
-            GameImport.remove(fresh); GameImport.remove(old);
-            boolean any = false;
-            for (Layer l : list(c, id)) {
+    static void stageLayers(File home, List<Layer> layers, File parent, boolean withCode) throws IOException {
+        markLayersDirty(home);
+        stage(home, layers, parent, withCode);
+        if (withCode) Files.delete(dirtyLayers(home).toPath());
+    }
+
+    /**
+     * The installed game's product code (CTR-P-AFEE), which says the region the runtime runs it as: from its own dump
+     * (Backdrop's info, read from the ROM), else the code its list entry expects. Null when neither is known.
+     */
+    static String productCode(Context c, String id) {
+        String fromDump = Backdrop.info(c, id).get("product");
+        if (fromDump != null && !fromDump.trim().isEmpty()) return fromDump;
+        EmblemGames.Entry entry = EmblemGames.entry(id);
+        return entry != null ? entry.code : null;
+    }
+
+    /** The suffix of a part of the mods folder made beside the one it replaces, and of the one it replaces. */
+    private static final String NEW = ".exalt-new", OLD = ".exalt-old";
+
+    /**
+     * Links the switched-on ones of layerList (folders in layersDir) into the mods folder parent (the game's, or a
+     * build's own). Every part (romfs, romfs_ext, the layers' pictures, the code patches) is made beside the one it
+     * replaces first and swapped in only once all are made, so a refusal (two layers replacing the game's code.bin)
+     * or a failed copy leaves the mods folder as it was: the runtime refuses a mod it can't apply whole, and a folder
+     * half staged would look whole.
+     */
+    static void stage(File layersDir, List<Layer> layerList, File parent, boolean withCode) throws IOException {
+        String[] trees = {"romfs", "romfs_ext"};
+        // the pictures are made outside textures/, where the texture pack's loader would find a half-made folder
+        File pictures = new File(new File(parent, "textures"), LAYER_TEXTURES), freshPictures = new File(parent, "layer-textures" + NEW);
+        File freshCode = new File(parent, "code" + NEW);
+        List<File> fresh = new ArrayList<>(Arrays.asList(freshPictures, freshCode));
+        for (String tree : trees) fresh.add(new File(parent, tree + NEW));
+        for (File f : fresh) GameImport.remove(f);
+        try {
+            for (Layer l : layerList) {
                 if (!l.on) continue;
-                File from = new File(new File(layers(c, id), l.name), tree);
-                if (from.isDirectory()) { link(from, fresh); any = true; }
+                File layer = new File(layersDir, l.name);
+                for (String tree : trees) if (new File(layer, tree).isDirectory()) link(new File(layer, tree), new File(parent, tree + NEW));
+                if (new File(layer, "textures").isDirectory()) link(new File(layer, "textures"), new File(freshPictures, l.name));
             }
-            if (live.exists()) Files.move(live.toPath(), old.toPath());
-            if (any) Files.move(fresh.toPath(), live.toPath());
-            GameImport.remove(old);
+            if (withCode) stageCode(layersDir, layerList, freshCode);
+        } catch (IOException | RuntimeException e) {
+            for (File f : fresh) GameImport.remove(f);
+            throw e;
         }
-        // the layers' pictures, beside the texture pack's own
-        File pictures = new File(new File(parent, "textures"), LAYER_TEXTURES);
-        GameImport.remove(pictures);
-        for (Layer l : list(c, id)) {
-            if (!l.on) continue;
-            File from = new File(new File(layers(c, id), l.name), "textures");
-            if (from.isDirectory()) link(from, new File(pictures, l.name));
+        for (String tree : trees) swap(new File(parent, tree + NEW), new File(parent, tree));
+        if (freshPictures.exists()) GameImport.mkdir(pictures.getParentFile());
+        swap(freshPictures, pictures);
+        if (withCode) {
+            for (String name : CODE_FILES) GameImport.remove(new File(parent, name));
+            GameImport.remove(new File(parent, "exefs"));
+            swap(new File(freshCode, "ips"), new File(parent, "ips"));
+            for (String name : CODE_FILES) {
+                File made = new File(freshCode, name);
+                if (made.exists()) Files.move(made.toPath(), new File(parent, name).toPath());
+            }
+            GameImport.remove(freshCode);
         }
-        if (withCode) stageCode(c, id, parent);
     }
 
-    /** The code files of the mods folder that layers provide, which stageCode replaces. */
+    /** Puts fresh in live's place: live goes, and fresh, when it was made, takes its name. */
+    private static void swap(File fresh, File live) throws IOException {
+        File old = new File(live.getPath() + OLD);
+        GameImport.remove(old);
+        if (live.exists()) Files.move(live.toPath(), old.toPath());
+        if (fresh.exists()) Files.move(fresh.toPath(), live.toPath());
+        GameImport.remove(old);
+    }
+
+    /** The code files of the mods folder that layers provide, which stage replaces. */
     private static final String[] CODE_FILES = {"code.bin", "code.ips", "code.bps", "exheader.bin"};
 
     /**
-     * The switched-on layers' code patches as the runtime reads them: each IPS in ips/ as "NN-layer-name.ips" (they
-     * apply in name order, so in layer order); code.bin, code.bps and exheader.bin replace the game's whole, so only
-     * one layer may provide each.
+     * The switched-on layers' code patches as the runtime reads them, into the empty folder parent: each IPS in ips/
+     * as "NN-layer-name.ips" (they apply in name order, so in layer order); code.bin, code.bps and exheader.bin
+     * replace the game's whole, so only one layer may provide each.
      */
-    private static void stageCode(Context c, String id, File parent) throws IOException {
+    private static void stageCode(File layersDir, List<Layer> layerList, File parent) throws IOException {
         File ips = new File(parent, "ips");
-        GameImport.remove(ips);
-        for (String name : CODE_FILES) GameImport.remove(new File(parent, name));
-        GameImport.remove(new File(parent, "exefs"));
         Map<String, String> whole = new HashMap<>();
         int number = 0;
-        for (Layer l : list(c, id)) {
+        for (Layer l : layerList) {
             if (!l.on) continue;
             number++;
-            File layer = new File(layers(c, id), l.name);
+            File layer = new File(layersDir, l.name);
             File[] patches = new File(layer, "ips").listFiles(f -> f.isFile());
             if (patches != null) {
                 Arrays.sort(patches, (x, y) -> x.getName().compareToIgnoreCase(y.getName()));
@@ -238,8 +295,10 @@ final class Exalt {
     }
 
     static void delete(Context c, String id, String name) {
-        GameImport.remove(new File(layers(c, id), name));
-        setOn(c, id, name, true);
+        synchronized (GameImport.POINTER_LOCK) {
+            setOn(c, id, name, true);
+            GameImport.remove(new File(layers(c, id), name));
+        }
     }
 
     // ---- importing a mod or a texture pack from a chosen folder or ZIP ----
@@ -247,6 +306,8 @@ final class Exalt {
     /** What a picked folder or ZIP turned out to be: a mod, imported already (done), or a texture pack still to add. */
     static final class Picked implements java.io.Closeable {
         String done; GameImport.TextureImport pack; java.io.Closeable source;
+        /** with modsOnly: this is no mod but a texture pack or HD movies, which need the game installed first */
+        boolean later;
         @Override public void close() { try { if (source != null) source.close(); } catch (IOException ignored) { } }
     }
 
@@ -267,7 +328,7 @@ final class Exalt {
     static String importMovies(Context c, String id, ImportPlan.Source source, ImportPlan.Entry movies, GameImport.Progress progress) throws Exception {
         File parent = GameImport.modsDir(GameImport.active(c, id), id);
         GameImport.mkdir(parent);
-        File stage = new File(parent, "movies.exalt-new"), target = new File(parent, "movies");
+        File stage = new File(parent, "movies" + NEW);
         GameImport.remove(stage);
         long[] done;
         try {
@@ -277,12 +338,58 @@ final class Exalt {
             done = copyAll(source, copies, stage, progress);
             // the copy is what gets installed, so it is what is checked
             checkMovies(stage);
-            synchronized (GameImport.POINTER_LOCK) {
-                GameImport.remove(target);
-                Files.move(stage.toPath(), target.toPath());
-            }
+            replaceMovies(parent, stage);
         } finally { GameImport.remove(stage); }
         return "HD movies imported (" + done[1] + " files). They play from the next start of the game.";
+    }
+
+    // Preflight headroom for the 10 Mbps variable-rate output and one extracted game movie in cache.
+    private static final long ENCODE_BYTES = 1L << 30, SCRATCH_BYTES = 256L << 20;
+
+    static void checkMovieEncodeSpace(long outputFree, long cacheFree, boolean sameVolume) throws IOException {
+        if (!sameVolume && !GameImport.fits(cacheFree, SCRATCH_BYTES, 0)) {
+            long required = SCRATCH_BYTES + GameImport.margin(SCRATCH_BYTES);
+            throw new IOException("Not enough free space in app storage for HD movie encoding. Free at least " + (required >> 20) + " MB.");
+        }
+        long scratch = sameVolume ? SCRATCH_BYTES : 0;
+        if (!GameImport.fits(outputFree, ENCODE_BYTES, scratch)) {
+            long required = ENCODE_BYTES + scratch + GameImport.margin(ENCODE_BYTES);
+            throw new IOException("Not enough free space on the HD movie destination. Free at least " + (required >> 20) + " MB before encoding.");
+        }
+    }
+
+    static boolean moviesParked(File parent) {
+        return Files.exists(new File(parent, "movies" + OLD).toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS);
+    }
+
+    static void recoverMovies(File parent) throws IOException {
+        synchronized (GameImport.POINTER_LOCK) {
+            if (!moviesParked(parent)) return;
+            File target = new File(parent, "movies"), old = new File(parent, "movies" + OLD);
+            if (target.exists()) {
+                GameImport.remove(old);
+                if (moviesParked(parent)) throw new IOException("Could not remove the previous HD movies.");
+            } else {
+                Files.move(old.toPath(), target.toPath());
+            }
+        }
+    }
+
+    static void replaceMovies(File parent, File stage) throws IOException {
+        synchronized (GameImport.POINTER_LOCK) {
+            recoverMovies(parent);
+            File target = new File(parent, "movies"), old = new File(parent, "movies" + OLD);
+            if (!stage.isDirectory()) throw new IOException("The new HD movies are missing.");
+            if (target.exists()) Files.move(target.toPath(), old.toPath());
+            try {
+                Files.move(stage.toPath(), target.toPath());
+            } catch (IOException failure) {
+                try { recoverMovies(parent); }
+                catch (IOException recovery) { failure.addSuppressed(recovery); }
+                throw failure;
+            }
+            recoverMovies(parent);
+        }
     }
 
     // ---- HD movies' index, as zakuro_gpu::movie reads it: refused at import unless the player can use all of it safely ----
@@ -413,6 +520,11 @@ final class Exalt {
      * pictures is a texture pack, returned checked against the installed pack for the caller to add (GameImport.addTextures).
      */
     static Picked pick(Context c, String id, Uri uri, boolean zip, GameImport.Progress progress) throws Exception {
+        return pick(c, id, uri, zip, false, progress);
+    }
+
+    /** The same; modsOnly imports a mod but leaves anything else (Picked.later), for a game that isn't installed yet. */
+    static Picked pick(Context c, String id, Uri uri, boolean zip, boolean modsOnly, GameImport.Progress progress) throws Exception {
         Picked picked = new Picked();
         try {
             ImportPlan.Source source; ImportPlan.Entry root; String archiveName = null;
@@ -441,7 +553,7 @@ final class Exalt {
                 source = new GameImport.DocumentsSource(r, uri);
                 root = new ImportPlan.Entry(rootId, rootName, true, -1);
             }
-            return pickFrom(c, id, source, root, archiveName, picked, progress);
+            return pickFrom(c, id, source, root, archiveName, modsOnly, picked, progress);
         } catch (Exception e) { picked.close(); throw e; }
     }
 
@@ -450,11 +562,13 @@ final class Exalt {
      * extension (null for a folder). picked.source, if set, is what closes source; picked is closed on failure.
      */
     static Picked pickFrom(Context c, String id, ImportPlan.Source source, ImportPlan.Entry root, String archiveName,
-            Picked picked, GameImport.Progress progress) throws Exception {
+            boolean modsOnly, Picked picked, GameImport.Progress progress) throws Exception {
         try {
             // HD movies made from the player's own video (tools/hd-movies): a folder holding movies.json
             ImportPlan.Entry movies = hasFile(source, root, "movies.json") ? root : findNamed(source, root, 2, "movies");
             if (movies != null && hasFile(source, movies, "movies.json")) {
+                if (!EmblemGames.hasHdMovies(id)) throw new IOException("HD movies are not available for this game.");
+                if (modsOnly) { picked.later = true; picked.close(); return picked; }
                 picked.done = importMovies(c, id, source, movies, progress);
                 picked.close();
                 return picked;
@@ -463,7 +577,7 @@ final class Exalt {
             String own = root.name.toLowerCase(Locale.ROOT);
             boolean layout = own.equals("mods") || own.equals("luma") || own.equals("titles") || own.equals("load") || own.equals("romfs") || own.equals("romfs_ext");
             String packName = safeName(layout && archiveName != null && !archiveName.isEmpty() ? archiveName : root.name);
-            ModLayout.Result mod = ModLayout.detect(source, root, packName, id);
+            ModLayout.Result mod = ModLayout.detect(source, root, packName, id, productCode(c, id));
             if (mod == null) {
                 // a texture pack may come as ZIPs inside the picked archive or folder (Fates' combined HD pack)
                 NestedZipSource pack = new NestedZipSource(source, GameImport.zipTemp(c, archiveName == null));
@@ -471,6 +585,7 @@ final class Exalt {
                 picked.source = () -> { try { pack.close(); } finally { if (outer != null) outer.close(); } };
                 ImportPlan.Entry packRoot = NestedZipSource.wrap(root);
                 if (!hasPng(pack, packRoot, 6)) throw new IOException("This " + (archiveName != null ? "archive" : "folder") + " holds neither a mod (romfs, ips or modpacks folders, or a code patch) nor PNG pictures (a texture pack).");
+                if (modsOnly) { picked.later = true; picked.close(); return picked; }
                 picked.pack = GameImport.inspectTextures(c, id, pack, packRoot.id);
                 return picked;
             }
@@ -510,11 +625,14 @@ final class Exalt {
             }
             done = copyAll(source, copies, stage, progress);
             if (done[1] == 0) throw new IOException("The mod's folders are empty.");
-            for (String name : names) {
-                File target = new File(home, name);
-                GameImport.remove(target);
-                Files.move(new File(stage, name).toPath(), target.toPath());
-                setOn(c, id, name, true);
+            synchronized (GameImport.POINTER_LOCK) {
+                markLayersDirty(home);
+                for (String name : names) {
+                    File target = new File(home, name);
+                    GameImport.remove(target);
+                    Files.move(new File(stage, name).toPath(), target.toPath());
+                    setOn(c, id, name, true);
+                }
             }
         } finally { GameImport.remove(stage); }
         StringBuilder text = new StringBuilder(names.size() == 1 ? "Mod “" + names.get(0) + "”" : names.size() + " mods (" + String.join(", ", names) + ")");
@@ -604,19 +722,33 @@ final class Exalt {
     }
 
     /**
-     * EmblemDS's recommended settings, once, when a game is first set up: of 16:9, no glow and 60 fps combat (its first
-     * speed, Awakening's at its own speed), what the game's entry has. A game set up before keeps its settings.
+     * EmblemDS's recommended settings, once, when a game is first set up. A game set up before keeps its settings.
      */
     static void firstSetup(Context c, String id) {
         if (prefs(c).getBoolean(id + ".defaults", false)) return;
         EmblemGames.Entry game = EmblemGames.entry(id);
         if (game == null) return;
         GameSettings s = GameSettings.load(c, id);
-        if (game.wide != null) setWide(s, game, true);
-        if (game.noGlow) s.enhancements.add("No glow");
-        if (game.combat.length > 0) setCombat(s, game, 1);
+        if (game.pokemon) {
+            s.resolution = 4;
+            s.enhancements.clear(); // their "60 FPS" codes double the game's speed; ORAS has native 60 fps built in.
+        } else {
+            if (game.wide != null) setWide(s, game, true);
+            if (game.noGlow) s.enhancements.add("No glow");
+            if (game.combat.length > 0) setCombat(s, game, 1);
+        }
         s.save(c);
         prefs(c).edit().putBoolean(id + ".defaults", true).commit();
+    }
+
+    /** The game's settings as its first setup left them; the name the player gave it stays. */
+    static void resetSettings(Context c, String id) {
+        GameSettings fresh = GameSettings.from(Collections.emptyMap(), id);
+        fresh.name = GameSettings.load(c, id).name;
+        fresh.save(c);
+        GameSettings.forgetOnce(c, id);
+        prefs(c).edit().remove(id + ".defaults").commit();
+        firstSetup(c, id);
     }
 
     // ---- temperatures: the hottest CPU zone and the hottest GPU zone (thermal zone names differ by chip maker) ----

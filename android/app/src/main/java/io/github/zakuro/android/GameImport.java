@@ -761,6 +761,9 @@ final class GameImport {
         }
         file.delete();
     }
+    /** Where in an installed version the DLC it was set up with is kept (installBuilt puts it there). */
+    static final String DLC_PATH = "dlc/dlc.cia";
+
     static File active(android.content.Context context, String id) throws IOException {
         File version = pointed(context, id);
         if (!new File(version, "game/game.3ds").isFile() || !arm64(new File(version, "code/title.so"))) {

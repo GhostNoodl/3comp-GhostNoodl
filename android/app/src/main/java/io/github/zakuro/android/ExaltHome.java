@@ -9,72 +9,95 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.view.*;
 import android.widget.*;
-import java.util.Locale;
 
 /**
- * One game's page, opened from the game picker (GamePicker) or from the game's menu: set the game up from the
- * player's own files (ExaltSetup), or, once it is set up, play it, rebuild its code for new mods, set it up again,
+ * One game's page, opened from the game picker (GamePicker) or from the game's menu: set a game up from the player's
+ * own files (SetupWizard, ExaltSetup), or, once it is set up, play it, rebuild its code for new mods, set it up again,
  * and move its in-game saves in and out as save ZIPs.
  *
- * <p>Setup is three steps on one page: the game file (any game EmblemDS plays: setup says which it is), the DLC if
- * the player has it, and the game's options (Naga's Tear, for Awakening); then Set up, with its progress below.
- *
- * <p>Drawn as the picker is (Glass): the page is a pane of glass over the game's blurred backdrop, under its logo.
+ * <p>Drawn as the picker is (Glass): the page is a pane of glass over the look's wallpaper, under the game's logo.
  */
 public final class ExaltHome extends Activity {
-    /** The installed game's title ID; or, with none, EXTRA_ENTRY: the game to set up (EmblemGames.ALL's index). */
-    static final String EXTRA_GAME = "emblem_game", EXTRA_ENTRY = "emblem_entry";
-    private static final int PICK_GAME = 1, EXPORT_SAVES = 2, RESTORE_SAVES = 3, PICK_DLC = 4, IMPORT_AZAHAR = 5, IMPORT_FILE = 6;
+    /** The installed game's title ID; with none, the page sets a game up. */
+    static final String EXTRA_GAME = "emblem_game";
+    // SetupWizard's pickers use 1, 4, 7, 8 and 9
+    // apart from SetupWizard's PICK_ requests: the same activity receives both
+    private static final int EXPORT_SAVES = 2, RESTORE_SAVES = 3, IMPORT_AZAHAR = 5, IMPORT_FILE = 6, INSTALL_UPDATE = 11;
     private TextView heading, status;
     private ProgressBar progress;
     private LinearLayout actions;
-    private boolean busy, setupOpen;
+    private boolean busy;
+    /** Setting a game up: the steps' page, in place of the game's. */
+    private SetupWizard wizard;
     /** The installed game this page is for, or null while setting one up. */
     private String id;
-    /** The game the player came to set up (may turn out to be another: setup takes whichever the file is). */
     private EmblemGames.Entry entry;
-    private Uri game, dlc;
-    /** Naga's Tear is on unless the player unticks it (Awakening). */
-    private boolean naga = true;
-    /** Keep the game's files on the microSD card (GameStorage) instead of internal storage. */
-    private boolean toCard;
-    /** The page's ground, and the game's backdrop and logo on it while the page is open (let go in onDestroy). */
-    private final Glass.Ground ground = new Glass.Ground();
-    private android.graphics.Bitmap backdrop, logo;
+    private final Ground.Clock wallClock = new Ground.Clock();
+    private boolean resumed, launching;
+    private android.graphics.Bitmap logo;
+    /** The front end's look (dark or light). */
+    private Glass.Look look;
     private ImageView logoView;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         EmblemGames.migrate(this);
-        id = getIntent().getStringExtra(EXTRA_GAME);
+        id = state == null ? getIntent().getStringExtra(EXTRA_GAME) : state.getString(EXTRA_GAME, getIntent().getStringExtra(EXTRA_GAME));
         if (id != null && !EmblemGames.installed(this).contains(id)) id = null;
-        int index = getIntent().getIntExtra(EXTRA_ENTRY, -1);
-        entry = id != null ? EmblemGames.entry(id) : index >= 0 && index < EmblemGames.ALL.length ? EmblemGames.ALL[index] : null;
-        setupOpen = id == null;
-        if (state != null) {
-            // what the player chose before the page was made again (turned, or back from the background)
-            setupOpen = state.getBoolean("setupOpen", setupOpen);
-            String g = state.getString("game"), d = state.getString("dlc");
-            game = g == null ? null : Uri.parse(g); dlc = d == null ? null : Uri.parse(d);
-            naga = state.getBoolean("naga", naga); toCard = state.getBoolean("toCard", toCard);
-        }
+        entry = EmblemGames.entry(id);
+        look = Glass.look(this);
+        // what the player chose before the page was made again (turned, or back from the background)
+        if (state != null) wizard = SetupWizard.restore(this, look, state);
+        if (wizard == null && id == null) wizard = new SetupWizard(this, look, null);
         build();
         Work.attach(workPage, pageKey());
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        resumed = true;
+        wallClock.play(!launching);
+    }
+
+    @Override protected void onPause() {
+        resumed = false;
+        wallClock.play(false);
+        super.onPause();
+    }
+
+    @Override protected void onRestart() {
+        super.onRestart();
+        // back from another page: what changed meanwhile shows
+        if (wizard != null) { wizard.returned(); return; }
+        refresh();
+    }
+
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
-        state.putBoolean("setupOpen", setupOpen);
-        if (game != null) state.putString("game", game.toString());
-        if (dlc != null) state.putString("dlc", dlc.toString());
-        state.putBoolean("naga", naga); state.putBoolean("toCard", toCard);
+        if (id != null) state.putString(EXTRA_GAME, id);
+        if (wizard != null) wizard.save(state);
     }
 
     private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
 
     private void build() {
         getWindow().setDecorFitsSystemWindows(false);
-        LinearLayout page = new LinearLayout(this);
+        if (wizard != null) {
+            releaseArt();
+            logoView = null; heading = null; status = null; progress = null; actions = null;
+            FrameLayout page = new FrameLayout(this);
+            wallClock.cover(page, look);
+            page.addView(wizard.view());
+            setContentView(page);
+            hideBars();
+            return;
+        }
+        LinearLayout page = new LinearLayout(this) {
+            @Override protected void onMeasure(int width, int height) {
+                int available = Math.min(dp(520) + getPaddingLeft() + getPaddingRight(), MeasureSpec.getSize(width));
+                super.onMeasure(MeasureSpec.makeMeasureSpec(available, MeasureSpec.EXACTLY), height);
+            }
+        };
         page.setOrientation(LinearLayout.VERTICAL);
         page.setGravity(Gravity.CENTER_HORIZONTAL);
         page.setPadding(dp(32), dp(24), dp(32), dp(24));
@@ -82,8 +105,9 @@ public final class ExaltHome extends Activity {
         // the game's logo above the pane, where it has one (read from its file when it was set up)
         logoView = new ImageView(this);
         logoView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        logoView.setMaxWidth(dp(420));
         logoView.setAdjustViewBounds(true);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(420), dp(96));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, dp(96));
         lp.bottomMargin = dp(14);
         page.addView(logoView, lp);
         loadArt();
@@ -91,30 +115,30 @@ public final class ExaltHome extends Activity {
         LinearLayout pane = new LinearLayout(this);
         pane.setOrientation(LinearLayout.VERTICAL);
         pane.setGravity(Gravity.CENTER_HORIZONTAL);
-        pane.setBackground(Glass.panel(this));
+        pane.setBackground(Glass.pane(this, look, Glass.PANEL_RADIUS));
         pane.setPadding(dp(28), dp(22), dp(28), dp(20));
-        page.addView(pane, new LinearLayout.LayoutParams(dp(520), -2));
+        page.addView(pane, new LinearLayout.LayoutParams(-1, -2));
 
-        TextView brand = Glass.brand(this);
+        TextView brand = Glass.brand(this, look);
         brand.setGravity(Gravity.CENTER);
         pane.addView(brand);
-        heading = Glass.text(this, "", 26, Glass.INK, true);
+        heading = Glass.label(this, look, "", 26, Glass.SEMIBOLD, look.ink);
         heading.setGravity(Gravity.CENTER);
         heading.setPadding(0, dp(4), 0, 0);
         pane.addView(heading);
         View bar = new View(this);
-        GradientDrawable gold = new GradientDrawable(); gold.setColor(Glass.GOLD); gold.setCornerRadius(dp(2));
-        bar.setBackground(gold);
+        GradientDrawable accent = new GradientDrawable(); accent.setColor(look.cursor); accent.setCornerRadius(dp(2));
+        bar.setBackground(accent);
         LinearLayout.LayoutParams barSize = new LinearLayout.LayoutParams(dp(40), dp(3)); barSize.setMargins(0, dp(10), 0, dp(6));
         pane.addView(bar, barSize);
 
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setIndeterminate(true);
-        progress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(Glass.GOLD));
+        progress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(look.cursor));
         progress.setVisibility(View.GONE);
         LinearLayout.LayoutParams ps = new LinearLayout.LayoutParams(-1, dp(4)); ps.setMargins(0, dp(12), 0, 0);
         pane.addView(progress, ps);
-        status = Glass.text(this, "", 14, Glass.MUTED, false);
+        status = Glass.label(this, look, "", 14, Glass.REGULAR, look.muted);
         status.setGravity(Gravity.CENTER);
         status.setPadding(0, dp(10), 0, dp(10));
         pane.addView(status);
@@ -126,170 +150,139 @@ public final class ExaltHome extends Activity {
 
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
-        scroll.setBackground(ground);
+        Glass.fadeEdges(scroll);
+        wallClock.cover(scroll, look);
+        scroll.setOnApplyWindowInsetsListener((v, insets) -> {
+            android.graphics.Insets safe = insets.getInsets(WindowInsets.Type.displayCutout() | WindowInsets.Type.systemBars());
+            v.setPadding(safe.left, safe.top, safe.right, safe.bottom);
+            return insets;
+        });
         FrameLayout centred = new FrameLayout(this);
         centred.addView(page, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
         scroll.addView(centred);
         setContentView(scroll);
-        WindowInsetsController c = getWindow().getInsetsController();
-        if (c != null) { c.hide(WindowInsets.Type.systemBars()); c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE); }
+        hideBars();
     }
 
-    /** The installed game's backdrop and logo, when they were read; else the plain ground and no logo. */
+    /** The whole screen for the page: the system bars come back with a swipe. Once the content is set (the window has its controller then). */
+    private void hideBars() {
+        WindowInsetsController bars = getWindow().getInsetsController();
+        if (bars != null) { bars.hide(WindowInsets.Type.systemBars()); bars.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE); }
+    }
+
+    /** The installed game's logo, when it was read; else no logo. */
     private void loadArt() {
         releaseArt();
-        if (id != null && Backdrop.extracted(this, id)) {
-            backdrop = Backdrop.backdrop(this, id);
-            logo = Backdrop.logo(this, id);
-        }
-        ground.set(backdrop);
-        logoView.setImageBitmap(logo);
+        if (id != null && Backdrop.extracted(this, id)) logo = Backdrop.logo(this, id);
+        Glass.showMark(logoView, look, logo);
         logoView.setVisibility(logo != null ? View.VISIBLE : View.GONE);
     }
 
     private void releaseArt() {
-        ground.set(null);
         if (logoView != null) logoView.setImageDrawable(null);
-        if (backdrop != null) backdrop.recycle();
         if (logo != null) logo.recycle();
-        backdrop = logo = null;
+        logo = null;
     }
 
-    @Override protected void onDestroy() { Work.detach(workPage); releaseArt(); super.onDestroy(); }
+    @Override protected void onDestroy() {
+        Work.detach(workPage); releaseArt();
+        super.onDestroy();
+    }
 
     private String name() { return entry != null ? entry.name : "a game"; }
-    private boolean awakening() { return entry == null || entry.awakeningMods; }
 
     private void refresh() {
         actions.removeAllViews();
-        heading.setText(setupOpen ? "Set up " + (entry != null ? entry.name : "a game") : name());
+        heading.setText(name());
         if (busy) {
             // only for a job that looks at it (setup, rebuild); a short save import just finishes
-            if (shownWork != null && shownWork.cancellable) actions.addView(button("Stop", false, v -> { shownWork.stop(); ExaltSetup.nativeCancel(); status.setText("Stopping…"); }));
-        } else if (setupOpen) {
-            if (status.getText().length() == 0) status.setText(setupText());
-            actions.addView(step("1", "Your game file", game == null ? "A decrypted .3ds, .cci or .cia" : ExaltSetup.displayName(this, game)));
-            actions.addView(button(game == null ? "Choose the game file" : "Choose another file", game == null, v -> pick(PICK_GAME)));
-            actions.addView(step("2", "DLC (optional)", dlc == null ? "The game's decrypted DLC .cia, if you have it" : ExaltSetup.displayName(this, dlc)));
-            actions.addView(button(dlc == null ? "Add the DLC" : "Choose another DLC file", false, v -> pick(PICK_DLC)));
-            int next = 3;
-            if (id == null && GameStorage.card(this) != null) {
-                // where a new game goes; one set up again stays where it is (it can be moved from the game list)
-                actions.addView(step(String.valueOf(next++), "Where to keep it", String.format(Locale.ROOT,
-                        "Free: %.1f GB internal, %.1f GB on the microSD card", GameStorage.internalFree(this) / 1e9, GameStorage.cardFree(this) / 1e9)));
-                // one choice of two: radio buttons, as tapping the ticked one must keep it (a check box unticked
-                // "Internal storage" when tapped, and that chose the card)
-                RadioButton[] where = new RadioButton[2];
-                where[0] = tick(new RadioButton(this), "Internal storage", !toCard, on -> { if (on) { toCard = false; where[1].setChecked(false); } });
-                where[1] = tick(new RadioButton(this), "microSD card: the game, its HD textures and HD movies (its code and saves stay internal)", toCard, on -> { if (on) { toCard = true; where[0].setChecked(false); } });
-                actions.addView(where[0]);
-                actions.addView(where[1]);
-            }
-            if (awakening()) {
-                actions.addView(step(String.valueOf(next), "Options", "Fire Emblem Awakening only"));
-                actions.addView(check("Naga's Tear (experimental)", naga, on -> {
-                    naga = on;
-                    if (on) new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Naga's Tear")
-                            .setMessage("You'll receive Naga's Tear the next time you enter the world map: Robin and Chrom find it, and "
-                                    + "Recall Fate appears in the map menu during battles.\n\nNaga's Tear is experimental. You can turn it "
-                                    + "off or on later in the menu (it then needs Apply and restart).")
-                            .setPositiveButton("OK", null).show();
-                }));
-            }
-            Button go = button("Set up", game != null, v -> setup());
-            go.setEnabled(game != null);
-            go.setAlpha(game != null ? 1f : 0.5f);
-            actions.addView(go);
-            if (id != null) actions.addView(button("Cancel", false, v -> { setupOpen = false; status.setText(""); refresh(); }));
-            else actions.addView(button("Back to the games", false, v -> games()));
+            if (shownWork != null && !shownWork.done && shownWork.setCancelled != null) actions.addView(button("Stop", false, v -> { stopWork(); status.setText("Stopping…"); }));
         } else {
             boolean unfinished = EmblemGames.setupUnfinished(this, id);
-            if (status.getText().length() == 0) status.setText(unfinished
-                    ? "Setup didn't finish, so the game's mods or files may be incomplete. Set it up again."
-                    : EmblemGames.launchFailed(this, id)
-                    ? "The game stopped last time. Set it up again if its files are damaged, or try again." : "Ready.");
-            if (!unfinished) actions.addView(button("Play", true, v -> { EmblemGames.setLaunchFailed(this, id, false); play(); }));
-            if (!unfinished && Exalt.codePending(this, id)) actions.addView(button("Rebuild for these mods (5-15 minutes)", false, v -> rebuild()));
-            actions.addView(button("Set up the game again", false, v -> { setupOpen = true; status.setText(setupText()); refresh(); }));
+            boolean launchFailed = EmblemGames.launchFailed(this, id);
+            boolean outdated = !unfinished && codeOutdated();
+            boolean unrecorded = !unfinished && !outdated && codeUnrecorded();
+            if (status.getText().length() == 0) {
+                status.setText(unfinished
+                        ? "Setup didn't finish, so the game's mods or files may be incomplete. Set it up again."
+                        : outdated
+                        ? "3comp was updated. Update this game's code to match before playing: the code built before is reused and only "
+                                + "what changed is compiled, so it takes a few minutes (up to 15 if nothing was kept from the last build)."
+                        : unrecorded
+                        ? "This game was set up before 3comp recorded what its code is built from, so it may run code from an older "
+                                + "version of 3comp (older fixes). It plays; Update the game's code makes sure. This first time it compiles the "
+                                + "whole game (up to 15 minutes), without the game file."
+                        : launchFailed
+                        ? "The game stopped last time. If it named a mod, turn that mod off under Mods. Set it up again if its files are damaged, or try again."
+                        : "Ready.");
+            }
+            if (outdated) actions.addView(button("Update the game's code", true, v -> rebuild()));
+            else if (!unfinished) actions.addView(button("Play", true, v -> { EmblemGames.setLaunchFailed(this, id, false); play(); }));
+            if (launchFailed && GameSettings.load(this, id).flag("custom_driver"))
+                actions.addView(button("Use system driver", false, v -> useSystemDriver()));
+            if (unrecorded) actions.addView(button("Update the game's code (up to 15 minutes)", false, v -> rebuild()));
+            else if (!unfinished && !outdated && Exalt.codePending(this, id)) actions.addView(button("Rebuild for these mods (5-15 minutes)", false, v -> rebuild()));
+            // the runtime refuses a mod it can't apply whole, so its switches have to be here as well as in the game's menu
+            if (!Exalt.list(this, id).isEmpty()) actions.addView(button("Mods", false, v -> chooseMods()));
+            // before a start too: a setting the game can't start with is changed here
+            actions.addView(button("Settings", false, v -> openSettings()));
+            if (!unfinished) actions.addView(button("Install an update from a file", false, v -> confirmInstallUpdate()));
+            if (!unfinished && hasInstalledUpdate(id)) actions.addView(button("Remove the update", false, v -> confirmRemoveUpdate()));
+            actions.addView(button("Set up the game again", false, v -> { wizard = new SetupWizard(this, look, id); build(); }));
             actions.addView(button("Export in-game saves", false, v -> pickSaves(true)));
             actions.addView(button("Restore in-game saves", false, v -> pickSaves(false)));
             actions.addView(button("Import saves from Azahar", false, v -> pickAzahar()));
             actions.addView(button("Import one save file", false, v -> pickSaveFile()));
-            if (hasEarlierSaves()) actions.addView(button("Undo the last restore or import", false, v -> undoRestore()));
+            if (SaveTransfer.canUndo(this, id)) actions.addView(button("Undo the last restore or import", false, v -> undoRestore()));
             actions.addView(button("Back to the games", false, v -> games()));
         }
-        View first = actions.getChildAt(setupOpen && !busy ? 1 : 0);
+        View first = actions.getChildAt(0);
         if (first != null) first.post(first::requestFocusFromTouch);
     }
 
-    private String setupText() {
-        return "Choose your own decrypted copy of " + name() + " (the " + (entry == EmblemGames.AWAKENING_EUR ? "European" : "US") + " release" + (entry == EmblemGames.FATES ? ", Special Edition" : "")
-                + "). EmblemDS builds the game's code for this device from it: this takes about 5 to 15 minutes. "
-                + "Keep EmblemDS open and the device charging. Your saves stay as they are.";
+    /** Leaves setup: back to the game's page when it set the game up again, else to the game picker. */
+    void leaveSetup() {
+        if (id == null) { games(); return; }
+        openGamePage(id);
     }
 
-    /** A step's number, title and note above its button. */
-    private View step(String number, String title, String note) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, dp(14), 0, 0);
-        TextView badge = new TextView(this);
-        badge.setText(number); badge.setTextSize(14); badge.setTypeface(Typeface.DEFAULT_BOLD);
-        badge.setTextColor(0xFF1A1405); badge.setGravity(Gravity.CENTER);
-        GradientDrawable dot = new GradientDrawable(); dot.setShape(GradientDrawable.OVAL); dot.setColor(Exalt.GOLD);
-        badge.setBackground(dot);
-        row.addView(badge, new LinearLayout.LayoutParams(dp(26), dp(26)));
-        LinearLayout words = new LinearLayout(this);
-        words.setOrientation(LinearLayout.VERTICAL);
-        words.setPadding(dp(12), 0, 0, 0);
-        words.addView(Glass.text(this, title, 16, Glass.INK, true));
-        TextView n = Glass.text(this, note, 13, Glass.MUTED, false);
-        n.setSingleLine(true);
-        n.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
-        words.addView(n);
-        row.addView(words, new LinearLayout.LayoutParams(0, -2, 1f));
-        return row;
+    /** The installed game's page, in place of setup. */
+    void openGamePage(String game) {
+        wizard = null;
+        id = game; entry = EmblemGames.entry(game);
+        build();
     }
 
-    private Button button(String label, boolean primary, View.OnClickListener l) {
+    /** Plays the game just set up, from its page (where a start that fails says why). */
+    void play(String game) {
+        openGamePage(game);
+        play();
+    }
+
+    boolean busy() { return busy; }
+
+    /** Stops the running job, when it can be stopped (setup, rebuild). */
+    void stopWork() { if (shownWork != null && shownWork.setCancelled != null) shownWork.stop(); }
+
+    String workStatus() { return shownWork != null ? shownWork.status : ""; }
+
+    Button button(String label, boolean primary, View.OnClickListener l) {
         Button b = new Button(this);
         b.setText(label); b.setAllCaps(false); b.setTextSize(16);
-        b.setTextColor(primary ? 0xFF1A1405 : Glass.INK);
-        b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        b.setTextColor(primary ? look.onAccent() : look.ink);
+        b.setTypeface(Glass.font(this, Glass.MEDIUM));
         b.setStateListAnimator(null);
-        b.setSingleLine(true); b.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
-        b.setBackground(primary ? Glass.primary(this) : Glass.row(this, true));
-        b.setOnClickListener(l);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(52)); lp.setMargins(0, dp(6), 0, dp(6));
+        b.setSingleLine(false); b.setMinHeight(dp(52));
+        b.setBackground(primary ? Glass.primary(this, look) : Glass.row(this, look));
+        b.setOnClickListener(v -> { if (v.isAttachedToWindow() && !isFinishing()) l.onClick(v); });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2); lp.setMargins(0, dp(6), 0, dp(6));
         b.setLayoutParams(lp);
         return b;
     }
 
-    private interface Toggle { void on(boolean v); }
-
-    private CheckBox check(String label, boolean on, Toggle t) { return tick(new CheckBox(this), label, on, t); }
-
-    private <B extends CompoundButton> B tick(B c, String label, boolean on, Toggle t) {
-        c.setText(label); c.setTextSize(16); c.setTextColor(Glass.INK);
-        c.setButtonTintList(android.content.res.ColorStateList.valueOf(Glass.GOLD));
-        c.setChecked(on);
-        c.setPadding(dp(8), 0, dp(14), 0);
-        android.graphics.drawable.StateListDrawable s = new android.graphics.drawable.StateListDrawable();
-        s.addState(new int[]{android.R.attr.state_focused}, chosen());
-        s.addState(new int[]{}, new android.graphics.drawable.ColorDrawable(0));
-        c.setBackground(s);
-        c.setOnCheckedChangeListener((b, v) -> t.on(v));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(52)); lp.setMargins(0, dp(6), 0, dp(6));
-        c.setLayoutParams(lp);
-        return c;
-    }
-
-    /** A tick's focused look: the chosen row's gold glass. */
-    private android.graphics.drawable.Drawable chosen() {
-        android.graphics.drawable.Drawable row = Glass.row(this, true);
-        row.setState(new int[]{android.R.attr.state_activated});
-        return row.getCurrent();
+    /** A row of setup that shows the chosen row's glass while it has the focus (the D-pad's place), clear otherwise. */
+    android.graphics.drawable.Drawable focusRow() {
+        return Glass.control(this, look, Glass.ROW_RADIUS, false);
     }
 
     /** The view A went down on and whether B went down here: a release acts only on the press it ends. */
@@ -318,32 +311,105 @@ public final class ExaltHome extends Activity {
             if (first) bPressedHere = true;
             else if (e.getAction() == KeyEvent.ACTION_UP) {
                 boolean pressed = bPressedHere; bPressedHere = false;
-                if (pressed && !e.isCanceled() && !busy) games();
+                if (pressed && !e.isCanceled()) back();
             }
             return true;
         }
         return super.dispatchKeyEvent(e);
     }
 
-    @Override public void onBackPressed() { if (!busy) games(); }
+    @Override public void onBackPressed() { back(); }
+
+    /** B or Back: a step back in setup, else out of the page. */
+    private void back() {
+        if (busy) return;
+        if (wizard == null) games();
+        else if (!wizard.back()) leaveSetup();
+    }
 
     /** Back to the game picker. */
-    private void games() {
+    void games() {
         startActivity(new Intent(this, GamePicker.class).putExtra(GamePicker.EXTRA_CHOOSE, true));
         finish();
+    }
+
+    /** The imported mods with their switches; Apply links the switched-on ones into place, as the game menu's Apply and restart does. */
+    private void chooseMods() {
+        if (busy) return;
+        java.util.List<Exalt.Layer> layers = Exalt.list(this, id);
+        String[] names = new String[layers.size()];
+        boolean[] on = new boolean[layers.size()];
+        for (int i = 0; i < names.length; i++) { names[i] = layers.get(i).name; on[i] = layers.get(i).on; }
+        Palette.question(this, false).setTitle("Mods")
+                .setMultiChoiceItems(names, on, (d, which, checked) -> on[which] = checked)
+                .setPositiveButton("Apply", (d, which) -> applyMods(layers, on))
+                .setNegativeButton("Cancel", null).show();
+    }
+
+    private void applyMods(java.util.List<Exalt.Layer> layers, boolean[] on) {
+        busy = true;
+        status.setText("Applying mods…");
+        refresh();
+        android.content.Context app = getApplicationContext();
+        String game = id;
+        new Thread(() -> {
+            String error = null;
+            try {
+                for (int i = 0; i < on.length; i++) if (layers.get(i).on != on[i]) Exalt.setOn(app, game, layers.get(i).name, on[i]);
+                Exalt.apply(app, game);
+            } catch (Exception e) { error = e.getMessage(); }
+            String failed = error;
+            runOnUiThread(() -> {
+                busy = false;
+                status.setText(failed != null ? "Mods could not be applied: " + failed
+                        : EmblemGames.setupUnfinished(app, game) ? "Mods applied. Setup is still incomplete." : "Mods applied. Press Play.");
+                refresh();
+            });
+        }, "exalt-home-mods").start();
+    }
+
+    private void openSettings() {
+        try {
+            SettingsDialog.show(this, id, GameImport.active(this, id), name(), false, () -> {
+                status.setText("Settings saved. They apply the next time you play.");
+                refresh();
+            }, null, null, null, null);
+        } catch (Exception e) {
+            status.setText("Settings unavailable: " + e.getMessage());
+        }
+    }
+
+    private void useSystemDriver() {
+        GameSettings settings = GameSettings.load(this, id);
+        settings.values.put("custom_driver", false);
+        try {
+            settings.save(this);
+            status.setText("System driver selected.");
+        } catch (IllegalStateException e) {
+            status.setText(e.getMessage());
+        }
+        refresh();
+    }
+
+    private void launching(boolean value) {
+        busy = launching = value;
+        wallClock.play(resumed && !launching && !isFinishing());
     }
 
     private void play() {
         if (busy) return;
         String game = id;
-        busy = true;
+        launching(true);
+        refresh();
         android.content.Context app = getApplicationContext();
         // another game may still run in the background (left with Home): ask before its process ends
         new Thread(() -> {
             String running = GamePicker.runningGame(app);
             if (running != null && !running.equals(game)) {
                 runOnUiThread(() -> {
-                    busy = false;
+                    if (isFinishing() || isDestroyed()) return;
+                    launching(false);
+                    refresh();
                     GamePicker.confirmSwitch(this, running, () -> start(game));
                 });
                 return;
@@ -354,42 +420,72 @@ public final class ExaltHome extends Activity {
 
     /** Ends another game's process (the player agreed, or none runs), then starts the game. */
     private void start(String game) {
-        if (busy) return;
-        busy = true;
+        if (busy || isFinishing() || isDestroyed()) return;
+        launching(true);
+        if (actions.getChildCount() != 0) refresh();
         EmblemGames.setCurrent(this, game);
         android.content.Context app = getApplicationContext();
         new Thread(() -> {
-            try { GamePicker.endOtherGame(app, game); }
+            boolean fresh;
+            try { fresh = GamePicker.endOtherGame(app, game); }
             catch (java.io.IOException e) {
-                runOnUiThread(() -> { busy = false; status.setText(e.getMessage()); refresh(); });
+                runOnUiThread(() -> { launching(false); status.setText(e.getMessage()); refresh(); });
                 return;
             }
             GameImport.recoverBeforeLaunch(app, game);
+            // making the Intent may re-stage mods, so it is made here, off the UI thread
+            Intent ready = null;
+            Exception failure = null;
+            try {
+                ready = GameLaunch.intent(app, game);
+                if (fresh) ready.addFlags(GameLaunch.FRESH_TASK);
+            }
+            catch (Exception e) { failure = e; }
+            Intent intent = ready;
+            Exception problem = failure;
             runOnUiThread(() -> {
-                busy = false;
+                if (isFinishing() || isDestroyed()) return;
                 try {
-                    GameLaunch.start(this, GameLaunch.intent(this, game));
+                    if (problem != null) throw problem;
+                    GameLaunch.start(this, intent);
                     releaseArt();
                     finish();
                 } catch (Exception e) {
+                    launching(false);
                     // a card that is out isn't the game failing
                     if (GameStorage.place(this, game) != GameStorage.Place.CARD_MISSING) EmblemGames.setLaunchFailed(this, game, true);
                     status.setText("The game could not start: " + e.getMessage());
+                    refresh();
                 }
             });
         }, "emblem-play").start();
     }
 
-    private void pick(int request) {
+    /** A file for setup (SetupWizard's request), or an update to install (INSTALL_UPDATE). */
+    void pickFile(int request) {
         if (busy) return;
         startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), request);
     }
 
+    /** One or more archives for setup. */
+    void pickZips(int request) {
+        if (busy) return;
+        startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), request);
+    }
+
+    /** A folder for setup. */
+    void pickFolder(int request) {
+        if (busy) return;
+        startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION), request);
+    }
+
     // Azahar's save is a folder, so this picks one: its sdmc folder, or anything down to title/<high>/<low>/data.
     private void pickAzahar() {
         if (busy) return;
-        startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), IMPORT_AZAHAR);
+        startActivityForResult(SaveTransfer.azaharPick(), IMPORT_AZAHAR);
     }
 
     private void pickSaveFile() {
@@ -425,8 +521,9 @@ public final class ExaltHome extends Activity {
     }
 
     private void askSlot(Uri uri, String saves, String name, java.util.List<String> slots, int guess) {
+        if (isFinishing() || isDestroyed()) return;
         int[] chosen = {guess};
-        AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        AlertDialog dialog = Palette.question(this, true)
                 .setTitle("Replace which save slot with " + name + "?")
                 .setSingleChoiceItems(slots.toArray(new String[0]), guess, (d, which) -> {
                     chosen[0] = which;
@@ -455,10 +552,7 @@ public final class ExaltHome extends Activity {
 
     private void pickSaves(boolean export) {
         if (busy) return;
-        Intent i = new Intent(export ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(export ? "application/zip" : "*/*");
-        if (export) i.putExtra(Intent.EXTRA_TITLE, "EmblemDS-" + (entry == null ? id : entry.code.replace("CTR-P-", "")) + "-saves-"
-                + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new java.util.Date()) + ".zip");
-        startActivityForResult(i, export ? EXPORT_SAVES : RESTORE_SAVES);
+        startActivityForResult(export ? SaveTransfer.exportPick(id) : SaveTransfer.restorePick(), export ? EXPORT_SAVES : RESTORE_SAVES);
     }
 
     /**
@@ -477,39 +571,46 @@ public final class ExaltHome extends Activity {
         private Page shown;
         /** the latest progress; then the result, once done */
         String status;
-        boolean done, succeeded;
+        boolean done;
         /** a setup: the title it set up (written by the worker before its result is posted) */
         volatile String made;
+        /** whether the job failed: its result is why */
+        boolean failed;
         /** whether Stop can end the job, and whether the player pressed it */
-        final boolean cancellable;
+        private final java.util.function.Consumer<Boolean> setCancelled;
         private volatile boolean stopRequested;
 
-        private Work(String page, String status, java.util.concurrent.Executor ui, boolean cancellable) {
-            this.page = page; this.status = status; this.ui = ui; this.cancellable = cancellable;
+        private Work(String page, String status, java.util.concurrent.Executor ui, java.util.function.Consumer<Boolean> setCancelled) {
+            this.page = page; this.status = status; this.ui = ui; this.setCancelled = setCancelled;
         }
 
-        void stop() { stopRequested = true; }
+        void stop() {
+            stopRequested = true;
+            setCancelled.accept(true);
+        }
         @Override public boolean cancelled() { return stopRequested; }
+        @Override public void activated(String id) { made = id; }
 
         /** Runs task on a worker thread for the page; null while another job runs. A result nobody saw is dropped. */
         static Work start(Page shown, String page, String working, java.util.concurrent.Executor ui, Task task) {
-            return start(shown, page, working, ui, false, task);
+            return start(shown, page, working, ui, null, task);
         }
 
-        /** The same; cancellable: the job looks at Stop (ExaltSetup.Ui.cancelled), so the page offers it. */
-        static Work start(Page shown, String page, String working, java.util.concurrent.Executor ui, boolean cancellable, Task task) {
+        /** Reset native cancellation before the worker and its Stop button can run. */
+        static Work start(Page shown, String page, String working, java.util.concurrent.Executor ui, java.util.function.Consumer<Boolean> setCancelled, Task task) {
             if (current != null && !current.done) return null;
-            Work work = new Work(page, working, ui, cancellable);
+            if (setCancelled != null) setCancelled.accept(false);
+            Work work = new Work(page, working, ui, setCancelled);
             current = work;
             work.shown = shown;
             new Thread(() -> {
                 String result;
-                boolean ok = false;
-                try { result = task.run(work); ok = true; }
-                catch (Exception e) { result = "Failed: " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()); }
+                boolean failed = false;
+                try { result = task.run(work); }
+                catch (Exception e) { result = "Failed: " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()); failed = true; }
                 String text = result;
-                boolean succeeded = ok;
-                ui.execute(() -> { work.done = true; work.succeeded = succeeded; work.status = text; work.update(); });
+                boolean didFail = failed;
+                ui.execute(() -> { work.done = true; work.failed = didFail; work.status = text; work.update(); });
             }, "emblem-home").start();
             work.update();
             return work;
@@ -536,14 +637,16 @@ public final class ExaltHome extends Activity {
     private final Work.Page workPage = this::show;
 
     /** Which page this is, as it was opened: a page made again finds its job by it. */
-    private String pageKey() { return getIntent().getStringExtra(EXTRA_GAME) + "|" + getIntent().getIntExtra(EXTRA_ENTRY, -1); }
+    private String pageKey() { return String.valueOf(getIntent().getStringExtra(EXTRA_GAME)); }
 
     private void run(String working, Work.Task task) { run(working, false, task); }
 
     private void run(String working, boolean cancellable, Work.Task task) {
         // the main thread's own handler, not this page's: the job may outlive the page
         android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
-        if (Work.start(workPage, pageKey(), working, main::post, cancellable, task) == null) status.setText(ExaltSetup.BUSY);
+        if (Work.start(workPage, pageKey(), working, main::post, cancellable ? ExaltSetup::nativeSetCancelled : null, task) != null) return;
+        if (wizard != null) wizard.failed(ExaltSetup.BUSY);
+        else status.setText(ExaltSetup.BUSY);
     }
 
     /** The job's progress, or its result once done. */
@@ -553,34 +656,33 @@ public final class ExaltHome extends Activity {
         if (isDestroyed()) return;
         shownWork = work;
         if (!work.done) {
-            status.setText(work.status);
-            if (busy) return;
-            busy = true; progress.setVisibility(View.VISIBLE);
-            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-            refresh();
+            if (!busy) {
+                busy = true;
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                if (wizard != null) wizard.show();
+                else { progress.setVisibility(View.VISIBLE); refresh(); }
+            }
+            if (wizard != null) wizard.working(work.status);
+            else status.setText(work.status);
             return;
         }
-        busy = false; progress.setVisibility(View.GONE);
+        busy = false;
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        if (work.succeeded && work.made != null) { id = work.made; entry = EmblemGames.entry(id); loadArt(); }
-        if (work.succeeded && setupOpen) { setupOpen = false; game = null; dlc = null; }
-        status.setText(work.status); refresh();
-    }
-
-    /** Whether the saves from before the last restore or import are still kept (SaveArchive.undoRestore). */
-    private boolean hasEarlierSaves() {
-        try { return SaveArchive.hasPrevious(getFilesDir(), id); }
-        catch (java.io.IOException e) { return false; }
+        if (wizard == null) { progress.setVisibility(View.GONE); status.setText(work.status); refresh(); return; }
+        if (work.made == null) { wizard.failed(work.status); return; }
+        id = work.made; entry = EmblemGames.entry(id);
+        if (!work.failed) { wizard.done(work.made, work.status); return; }
+        // installed, but a later step failed: the game's page says what to do about it
+        openGamePage(work.made);
+        status.setText(work.status);
+        refresh();
     }
 
     private void undoRestore() {
         if (busy) return;
         String saves = id;
         android.content.Context app = getApplicationContext();
-        run("Going back to your earlier saves…", work -> {
-            try (SaveArchive.Guard ignored = SaveArchive.lock(app.getFilesDir(), saves)) { SaveArchive.undoRestore(app.getFilesDir(), saves); }
-            return "Your earlier saves are back. The saves you had are kept: undo again to bring them back.";
-        });
+        run("Going back to your earlier saves…", work -> SaveTransfer.undo(app, saves));
     }
 
     private void rebuild() {
@@ -589,63 +691,133 @@ public final class ExaltHome extends Activity {
         android.content.Context app = getApplicationContext();
         run("Starting the rebuild…", true, work -> {
             ExaltSetup.rebuild(app, rebuilt, work);
-            return "The game's code is rebuilt for your mods. Press Play.";
+            // a start refused for outdated code counted as a failed launch (GamePicker.startFailed)
+            EmblemGames.setLaunchFailed(app, rebuilt, false);
+            return "The game's code is rebuilt for this version of 3comp and your mods. Press Play.";
         });
     }
 
-    private void setup() {
-        if (busy || game == null) return;
-        Uri g = game, d = dlc;
-        boolean n = naga && awakening();
-        // set up again: where the game is now; new: as chosen (with a card in)
-        boolean card = id != null ? GameStorage.place(this, id) != GameStorage.Place.INTERNAL : toCard && GameStorage.card(this) != null;
-        // set up again: only this game's file is taken (another game's would replace it)
-        String again = id;
+    /** Whether the game has an update installed (ExaltSetup.installedUpdate); when that can't be told (logged), no. */
+    boolean hasInstalledUpdate(String game) {
+        try { return ExaltSetup.installedUpdate(this, game) != null; }
+        catch (java.io.IOException e) { android.util.Log.w("EmblemDS", "Can't tell whether " + game + " has an update installed", e); return false; }
+    }
+
+    /** What the player gives up with an update: 3comp's changes to the game's code that aren't made for it ("" for none). */
+    static String updateTradeOff(EmblemGames.Entry game) {
+        if (game == null) return "";
+        if (game.awakeningMods)
+            return "3comp's changes to " + game.name + "'s code are made for the cartridge release, so the updated game plays "
+                    + "without them. Removing the update brings them back.";
+        String update = EmblemGames.supportedUpdate(game);
+        if (update == null) return "";
+        return "Choose update " + update + ": native 60 fps and 3comp's other enhancements for " + game.name + " are made for it and "
+                + "for the cartridge release, so the game plays without them with an older update."
+                + (game == EmblemGames.SUN || game == EmblemGames.ULTRA_MOON ? " The one-screen layout works only without an update." : "");
+    }
+
+    /** Asked before the file is picked, so the picked file goes straight to installUpdate. */
+    private void confirmInstallUpdate() {
+        if (busy) return;
+        Palette.question(this, false).setTitle("Install an update?")
+                .setMessage("Choose the game's update file (.cia), encrypted or decrypted. 3comp decrypts it if it is encrypted and "
+                        + "compiles the game's code again from it" + (hasInstalledUpdate(id) ? ", in place of the update installed now" : "")
+                        + ": an update changes most of the code, so this takes about 20 minutes to an hour. In-game saves stay where "
+                        + "they are; quick saves made before may not load with the update."
+                        + (updateTradeOff(entry).isEmpty() ? "" : "\n\n" + updateTradeOff(entry)))
+                .setPositiveButton("Choose the file", (d, w) -> pickFile(INSTALL_UPDATE))
+                .setNegativeButton("Cancel", null).show();
+    }
+
+    private void installUpdate(Uri update) {
+        if (busy) return;
+        String updated = id;
+        android.content.Context app = getApplicationContext();
+        run("Starting the update…", true, work -> {
+            ExaltSetup.installUpdate(app, updated, update, work);
+            EmblemGames.setLaunchFailed(app, updated, false);
+            return "The update is installed and the game's code is built from it. Press Play.";
+        });
+    }
+
+    private void confirmRemoveUpdate() {
+        if (busy) return;
+        Palette.question(this, true).setTitle("Remove the update?")
+                .setMessage("3comp compiles the game's code from the cartridge release again (about 20 minutes to an hour). "
+                        + "An in-game save made with the update may not load without it: export your saves first. Quick saves made with "
+                        + "the update may not load either.")
+                .setPositiveButton("Remove", (d, w) -> removeUpdate())
+                .setNegativeButton("Cancel", null).show();
+    }
+
+    private void removeUpdate() {
+        if (busy) return;
+        String updated = id;
+        android.content.Context app = getApplicationContext();
+        run("Starting the rebuild…", true, work -> {
+            ExaltSetup.removeUpdate(app, updated, work);
+            EmblemGames.setLaunchFailed(app, updated, false);
+            return "The update is removed and the game's code is built from the cartridge release again. Press Play.";
+        });
+    }
+
+    /** ExaltSetup.codeOutdated; also when that can't be told (the reason is logged), so the game isn't played with it. */
+    private boolean codeOutdated() {
+        try { return ExaltSetup.codeOutdated(this, id); }
+        catch (java.io.IOException e) { android.util.Log.w("EmblemDS", "Can't tell whether " + id + "'s code is current", e); return true; }
+    }
+
+    /** ExaltSetup.codeUnrecorded; also when that can't be told (the reason is logged), so the page warns. */
+    private boolean codeUnrecorded() {
+        try { return ExaltSetup.codeUnrecorded(this, id); }
+        catch (java.io.IOException e) { android.util.Log.w("EmblemDS", "Can't tell whether " + id + "'s code is recorded", e); return true; }
+    }
+
+    /** Sets the game up as the wizard's request says, with its progress on the wizard's page. */
+    void setUp(ExaltSetup.Request request) {
+        if (busy) return;
         android.content.Context app = getApplicationContext();
         run("Starting setup…", true, work -> {
-            String made = ExaltSetup.run(app, g, d, n, card, again, work);
-            EmblemGames.Entry madeEntry = EmblemGames.entry(made);
-            work.say("Reading the game's pictures for the game list…");
-            Backdrop.refresh(app, made);
-            work.made = made;
-            boolean nagaOn = n && madeEntry.awakeningMods;
-            return madeEntry.name + " is set up. Press Play; the menu (Back in game) has the settings, mods and textures."
-                    + (nagaOn ? "\n\nNaga's Tear is on (experimental): you'll receive it the next time you enter the world map." : "");
+            ExaltSetup.Result made = ExaltSetup.run(app, request, work);
+            EmblemGames.Entry game = EmblemGames.entry(made.id);
+            StringBuilder text = new StringBuilder(game.name + " is set up. Play it here or from the game list; its menu (Back in game) "
+                    + "has the settings, mods and textures.");
+            if (request.naga && game.awakeningMods) text.append("\n\nNaga's Tear is on (experimental): you'll receive it the next time you enter the world map.");
+            if (!made.notes.isEmpty()) text.append("\n\n").append(String.join("\n", made.notes));
+            if (request.shaders) text.append("\n\n").append(precompile(app, made.id, work));
+            return text.toString();
         });
+    }
+
+    /** The game is set up whatever happens here: a failure is only said. */
+    private static String precompile(android.content.Context c, String id, ExaltSetup.Ui ui) {
+        try {
+            if (ShaderPrecompile.current(c, id)) return "Its shaders are already precompiled.";
+            ui.say("Precompiling shaders…");
+            String said = ShaderPrecompile.run(c, id, ui);
+            return ui.cancelled() ? "Shader precompile stopped: what was made is kept, and the game compiles the rest as it plays." : said;
+        } catch (Exception e) {
+            android.util.Log.w("EmblemDS", "Shader precompile for " + id + " failed", e);
+            return "Shaders not precompiled: " + e.getMessage() + " The game compiles them as it plays.";
+        }
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (result != RESULT_OK || data == null || data.getData() == null || status == null) return;
-        Uri uri = data.getData();
-        if (request == PICK_GAME) { game = uri; refresh(); return; }
-        if (request == PICK_DLC) { dlc = uri; refresh(); return; }
+        if (result != RESULT_OK || data == null) return;
+        java.util.List<Uri> uris = new java.util.ArrayList<>();
+        if (data.getClipData() != null) for (int i = 0; i < data.getClipData().getItemCount(); i++) uris.add(data.getClipData().getItemAt(i).getUri());
+        else if (data.getData() != null) uris.add(data.getData());
+        if (uris.isEmpty()) return;
+        if (wizard != null) { wizard.picked(request, uris); return; }
+        Uri uri = uris.get(0);
         String saves = id;
         if (saves == null) return;
         android.content.Context app = getApplicationContext();
+        if (request == INSTALL_UPDATE) { installUpdate(uri); return; }
         if (request == IMPORT_FILE) { chooseSlotFor(uri, saves); return; }
-        if (request == IMPORT_AZAHAR) { run("Importing Azahar saves…", work -> {
-            java.io.File files = app.getFilesDir();
-            try (SaveArchive.Guard ignored = SaveArchive.lock(files, saves)) {
-                SaveArchive.recover(files, saves);
-                String extra = SaveArchive.restoreAzahar(files, saves, new GameImport.DocumentsSource(app.getContentResolver(), uri),
-                        android.provider.DocumentsContract.getTreeDocumentId(uri));
-                return "Azahar saves imported. Your previous saves are kept as a recovery copy." + (extra == null ? "" : "\n" + extra);
-            }
-        }); return; }
-        if (request == EXPORT_SAVES || request == RESTORE_SAVES) run(request == EXPORT_SAVES ? "Exporting saves…" : "Restoring saves…", work -> {
-            java.io.File files = app.getFilesDir();
-            try (SaveArchive.Guard ignored = SaveArchive.lock(files, saves)) {
-                SaveArchive.recover(files, saves);
-                if (request == EXPORT_SAVES) try (java.io.OutputStream out = app.getContentResolver().openOutputStream(uri, "w")) {
-                    if (out == null) throw new java.io.IOException("Cannot write the chosen file.");
-                    SaveArchive.exportZip(files, saves, out);
-                } else try (java.io.InputStream in = app.getContentResolver().openInputStream(uri)) {
-                    if (in == null) throw new java.io.IOException("Cannot read the chosen file.");
-                    SaveArchive.restoreZip(files, saves, in);
-                }
-            }
-            return request == EXPORT_SAVES ? "Saves exported." : "Saves restored. Your previous saves are kept as a recovery copy.";
-        });
+        if (request == IMPORT_AZAHAR) { run("Importing Azahar saves…", work -> SaveTransfer.importAzahar(app, saves, uri)); return; }
+        if (request == EXPORT_SAVES) run("Exporting saves…", work -> SaveTransfer.export(app, saves, uri));
+        if (request == RESTORE_SAVES) run("Restoring saves…", work -> SaveTransfer.restore(app, saves, uri));
     }
 }

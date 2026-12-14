@@ -21,7 +21,13 @@ pub struct Texture<'a> {
 fn u32_at(data: &[u8], at: usize) -> Option<u32> { Some(u32::from_le_bytes(data.get(at..at.checked_add(4)?)?.try_into().ok()?)) }
 
 /// An offset stored relative to where it is stored, as CGFX does.
-fn relative(data: &[u8], at: usize) -> Option<usize> { at.checked_add(u32_at(data, at)? as usize) }
+fn relative(data: &[u8], at: usize) -> Option<usize> {
+    let offset = u32_at(data, at)? as i32;
+    if offset == 0 { return None; }
+    let target = usize::try_from(at as i64 + offset as i64).ok()?;
+    data.get(target)?;
+    Some(target)
+}
 
 /// The bytes one mip level of `format` takes, or None for a format the picker can't use.
 fn level_bytes(format: u32, width: u32, height: u32) -> Option<usize> {
@@ -44,6 +50,40 @@ pub fn cbmd_common(cbmd: &[u8]) -> Option<&[u8]> {
     cbmd.get(at..).filter(|rest| !rest.is_empty())
 }
 
+/// Common CGFX followed by distinct regional/language CGFXs, in CBMD order.
+/// Bound compressed slices and declared expansion before calling the shared LZ reader.
+/// CBMD has fourteen CGFX offsets at 0x08..0x40 and a sound offset at 0x84.
+pub(crate) fn cbmd_graphics(cbmd: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    const LIMIT: usize = 8 * 1024 * 1024;
+    let invalid = || "invalid CBMD graphics table".to_owned();
+    if cbmd.get(..4) != Some(b"CBMD") || cbmd.len() < 0x88 { return Err(invalid()); }
+    let mut offsets = Vec::new();
+    for field in (8..0x40).step_by(4) {
+        let at = u32_at(cbmd, field).ok_or_else(invalid)? as usize;
+        if at == 0 && field != 8 { continue; }
+        if at < 0x88 || at >= cbmd.len() { return Err(invalid()); }
+        if !offsets.contains(&at) { offsets.push(at); }
+    }
+    let sound = u32_at(cbmd, 0x84).ok_or_else(invalid)? as usize;
+    if sound != 0 && (sound >= cbmd.len() || offsets.iter().any(|&at| at >= sound)) { return Err(invalid()); }
+    let mut total = 0usize;
+    let mut graphics = Vec::new();
+    for &at in &offsets {
+        let end = offsets.iter().copied().filter(|&next| next > at)
+            .chain((sound != 0).then_some(sound)).min().unwrap_or(cbmd.len());
+        let packed = &cbmd[at..end];
+        if packed.first() != Some(&0x11) { return Err("CBMD graphics must be LZ11".into()); }
+        let short = (u32_at(packed, 0).ok_or_else(invalid)? >> 8) as usize;
+        let size = if short == 0 { u32_at(packed, 4).ok_or_else(invalid)? as usize } else { short };
+        total = total.checked_add(size).ok_or_else(invalid)?;
+        if size < 20 || total > LIMIT { return Err("CBMD graphics exceed 8 MiB".into()); }
+        let bytes = exalt_mods::lz::unpack(packed)?;
+        if bytes.len() != size { return Err("CBMD expansion length mismatch".into()); }
+        graphics.push(bytes);
+    }
+    Ok(graphics)
+}
+
 /// The image textures of a CGFX file (the textures dictionary, DATA's second entry).
 pub fn cgfx_textures(cgfx: &[u8]) -> Vec<Texture<'_>> {
     let mut found = Vec::new();
@@ -64,7 +104,7 @@ pub fn cgfx_textures(cgfx: &[u8]) -> Vec<Texture<'_>> {
             let name_at = relative(cgfx, entry + 8)?;
             let object = relative(cgfx, entry + 12)?;
             let name = cgfx.get(name_at..)?.split(|&b| b == 0).next().map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default();
-            if let Some(texture) = texture(cgfx, object, name) { found.push(texture); }
+            if let Some(texture) = texture(cgfx, object, name, None) { found.push(texture); }
         }
         Some(())
     })();
@@ -73,11 +113,16 @@ pub fn cgfx_textures(cgfx: &[u8]) -> Vec<Texture<'_>> {
 
 /// A TXOB that is an image texture: type 0x20000011, then "TXOB"; height, width at 0x18;
 /// the PICA format at 0x34; the image (height, width, size, relative data offset) at 0x3C.
-fn texture(cgfx: &[u8], at: usize, name: String) -> Option<Texture<'_>> {
-    if u32_at(cgfx, at)? != 0x2000_0011 || cgfx.get(at + 4..at + 8)? != b"TXOB" { return None; }
+pub(crate) fn texture(cgfx: &[u8], at: usize, name: String, cube_face: Option<usize>) -> Option<Texture<'_>> {
+    let face = match (u32_at(cgfx, at)?, cube_face) {
+        (0x2000_0011, None) => 0,
+        (0x2000_0009, Some(face)) if face < 6 => face,
+        _ => return None,
+    };
+    if cgfx.get(at + 4..at + 8)? != b"TXOB" { return None; }
     let (height, width, format) = (u32_at(cgfx, at + 0x18)?, u32_at(cgfx, at + 0x1C)?, u32_at(cgfx, at + 0x34)?);
     if width == 0 || height == 0 || width > 1024 || height > 1024 || width % 8 != 0 || height % 8 != 0 { return None; }
-    let image = relative(cgfx, at + 0x38)?;
+    let image = relative(cgfx, at + 0x38 + face * 4)?;
     let size = level_bytes(format, width, height)?;
     if (u32_at(cgfx, image + 8)? as usize) < size { return None; }
     let start = relative(cgfx, image + 0x0C)?;
@@ -114,33 +159,32 @@ pub fn picture(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     bytes
 }
 
-#[cfg(target_os = "android")]
-mod jni_bridge {
-    use jni::objects::{JClass, JString};
-    use jni::sys::jstring;
-    use jni::JNIEnv;
-    use std::path::{Path, PathBuf};
-
-    fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    fn write(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
         let part = path.with_extension("part");
         std::fs::write(&part, bytes).map_err(|e| format!("{}: {e}", part.display()))?;
         std::fs::rename(&part, path).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// Writes the icon to `icon` and the banner's largest picture to `banner`. The icon is needed,
-    /// the banner is not: a game whose banner can't be read just has no splash.
-    fn extract(rom: &Path, icon: &Path, banner: &Path) -> Result<(), String> {
+    /// Writes the icon, banner picture and optional BNR1 model. Model decoding or
+    /// writing must never prevent the two existing picture outputs from working.
+    pub fn extract(rom: &std::path::Path, icon: &std::path::Path, banner: &std::path::Path, model: &std::path::Path) -> Result<(), String> {
         let title = zakuro_fs::Title::load(rom).map_err(|e| format!("The game file can't be read: {e}"))?;
         let smdh = title.exefs_file("icon").and_then(zakuro_fs::smdh::Smdh::parse).ok_or("the game has no icon")?;
         let side = zakuro_fs::smdh::ICON_SIZE as u32;
-        write(icon, &super::picture(side, side, &smdh.icon))?;
+        write(icon, &picture(side, side, &smdh.icon))?;
+        let cgfx = title.exefs_file("banner").and_then(cbmd_common).and_then(|packed| exalt_mods::lz::unpack(packed).ok());
         let splash = (|| {
-            let packed = super::cbmd_common(title.exefs_file("banner")?)?;
-            let cgfx = exalt_mods::lz::unpack(packed).ok()?;
-            let textures = super::cgfx_textures(&cgfx);
-            let chosen = super::splash(&textures)?;
-            Some(super::picture(chosen.width, chosen.height, &super::decode(chosen)?))
+            let textures = cgfx_textures(cgfx.as_deref()?);
+            let chosen = self::splash(&textures)?;
+            Some(picture(chosen.width, chosen.height, &decode(chosen)?))
         })();
+        let baked = title.exefs_file("banner").and_then(|cbmd| {
+            match cbmd_graphics(cbmd) {
+                Ok(graphics) => crate::banner_model::bake(&graphics[0], &graphics[1..]),
+                Err(error) => { log::warn!("Banner model fallback: {error}"); None }
+            }
+        });
+        write_model(model, baked.as_deref());
         match splash {
             Some(bytes) => write(banner, &bytes),
             None => {
@@ -151,12 +195,36 @@ mod jni_bridge {
         }
     }
 
+    fn write_model(path: &std::path::Path, bytes: Option<&[u8]>) {
+        if let Some(bytes) = bytes {
+            match write(path, bytes) {
+                Ok(()) => return,
+                Err(error) => log::warn!("EmblemDS: banner model not saved: {error}"),
+            }
+        }
+        for stale in [path.to_path_buf(), path.with_extension("part")] {
+            if let Err(error) = std::fs::remove_file(&stale) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!("EmblemDS: cannot remove stale banner model {}: {error}", stale.display());
+                }
+            }
+        }
+    }
+
+#[cfg(target_os = "android")]
+mod jni_bridge {
+    use jni::objects::{JClass, JString};
+    use jni::sys::jstring;
+    use jni::JNIEnv;
+    use std::path::PathBuf;
+
     /// Null when the icon (and, when it could be read, the banner) were written, else what went wrong.
     #[no_mangle]
-    pub extern "system" fn Java_io_github_zakuro_android_CartArt_nativeExtract<'a>(mut env: JNIEnv<'a>, _: JClass<'a>, rom: JString<'a>, icon: JString<'a>, banner: JString<'a>) -> jstring {
+    pub extern "system" fn Java_io_github_zakuro_android_CartArt_nativeExtract<'a>(mut env: JNIEnv<'a>, _: JClass<'a>, rom: JString<'a>, icon: JString<'a>, banner: JString<'a>, model: JString<'a>) -> jstring {
         let text = |env: &mut JNIEnv<'a>, s: &JString<'a>| env.get_string(s).map(String::from).unwrap_or_default();
         let (rom, icon, banner) = (PathBuf::from(text(&mut env, &rom)), PathBuf::from(text(&mut env, &icon)), PathBuf::from(text(&mut env, &banner)));
-        let result = std::panic::catch_unwind(|| extract(&rom, &icon, &banner)).unwrap_or_else(|_| Err("Reading the game's icon failed unexpectedly.".to_owned()));
+        let model = PathBuf::from(text(&mut env, &model));
+        let result = std::panic::catch_unwind(|| super::extract(&rom, &icon, &banner, &model)).unwrap_or_else(|_| Err("Reading the game's icon failed unexpectedly.".to_owned()));
         match result {
             Ok(()) => std::ptr::null_mut(),
             Err(error) => env.new_string(error).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut()),
@@ -167,6 +235,22 @@ mod jni_bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn banner_model_optional_write_clears_stale_files() {
+        let root = std::env::temp_dir().join(format!("emblem-model-write-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let model = root.join("model.bin");
+        write_model(&model, Some(b"BNR1"));
+        assert_eq!(std::fs::read(&model).unwrap(), b"BNR1");
+        std::fs::write(model.with_extension("part"), b"partial").unwrap();
+        write_model(&model, None);
+        assert!(!model.exists());
+        assert!(!model.with_extension("part").exists());
+        // An unwritable destination stays optional and does not panic.
+        write_model(&root.join("missing/model.bin"), Some(b"BNR1"));
+        std::fs::remove_dir(&root).unwrap();
+    }
 
     /// A CGFX with one 8x8 RGBA8 texture named "T", laid out as the banners are.
     fn sample() -> Vec<u8> {

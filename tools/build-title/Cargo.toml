@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-recomp3ds = { git = "https://github.com/fearkov/3dsrecomp", rev = "730fbac3b104a904d1a3d2faab8b3c903fad7a09" }
+recomp3ds = { git = "https://github.com/teton-dev/3dsrecomp", rev = "e5d98af23f72bcfe878ea0941ac81a57d32a8d1c" }
 recomp-abi.workspace = true
 zakuro-core.workspace = true
 zakuro-fs.workspace = true

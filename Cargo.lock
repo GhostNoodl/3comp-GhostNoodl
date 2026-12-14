@@ -2800,6 +2800,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
+name = "oras-mods"
+version = "0.2.32"
+dependencies = [
+ "ab_glyph",
+ "log",
+ "png",
+ "tiny-skia",
+ "zakuro-fs",
+ "zakuro-gpu",
+]
+
+[[package]]
 name = "orbclient"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3116,7 +3128,7 @@ dependencies = [
 [[package]]
 name = "recomp-abi"
 version = "0.1.0"
-source = "git+https://github.com/fearkov/3dsrecomp?rev=730fbac3b104a904d1a3d2faab8b3c903fad7a09#730fbac3b104a904d1a3d2faab8b3c903fad7a09"
+source = "git+https://github.com/teton-dev/3dsrecomp?rev=e5d98af23f72bcfe878ea0941ac81a57d32a8d1c#e5d98af23f72bcfe878ea0941ac81a57d32a8d1c"
 dependencies = [
  "libloading",
 ]
@@ -3124,10 +3136,11 @@ dependencies = [
 [[package]]
 name = "recomp3ds"
 version = "0.1.0"
-source = "git+https://github.com/fearkov/3dsrecomp?rev=730fbac3b104a904d1a3d2faab8b3c903fad7a09#730fbac3b104a904d1a3d2faab8b3c903fad7a09"
+source = "git+https://github.com/teton-dev/3dsrecomp?rev=e5d98af23f72bcfe878ea0941ac81a57d32a8d1c#e5d98af23f72bcfe878ea0941ac81a57d32a8d1c"
 dependencies = [
  "libc",
  "recomp-abi",
+ "sha2",
 ]
 
 [[package]]
@@ -4687,6 +4700,7 @@ dependencies = [
  "image",
  "log",
  "nokhwa",
+ "oras-mods",
  "raw-window-handle",
  "recomp3ds",
  "rfd",
@@ -4711,8 +4725,10 @@ dependencies = [
  "libloading",
  "log",
  "lz4_flex",
+ "memmap2",
  "ndk",
  "ndk-sys",
+ "oras-mods",
  "png",
  "raw-window-handle",
  "rayon",
@@ -4720,6 +4736,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sevenz-rust2",
+ "sha2",
  "zakuro-common",
  "zakuro-core",
  "zakuro-fs",
@@ -4785,6 +4802,7 @@ dependencies = [
  "crc32fast",
  "log",
  "memmap2",
+ "sha2",
  "thiserror 2.0.20",
  "zakuro-common",
 ]

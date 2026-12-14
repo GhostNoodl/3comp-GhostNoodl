@@ -1,4 +1,6 @@
 *.sh text eol=lf
 android/scripts/Containerfile text eol=lf
+# A patch with CRLF endings doesn't apply.
+android/cia3ds/cia3ds.patch text eol=lf -whitespace
 # Preserve formatting in the pinned third-party snapshot.
 android/third_party/** -whitespace

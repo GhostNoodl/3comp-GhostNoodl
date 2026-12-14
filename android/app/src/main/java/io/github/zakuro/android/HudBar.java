@@ -16,7 +16,7 @@ import android.view.View;
  * calls {@link #update} once a second.
  */
 final class HudBar extends View {
-    static final float HEIGHT_DP = 22;
+    private static final float HEIGHT_DP = 22;
 
     private final float dp;
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG), line = new Paint(Paint.ANTI_ALIAS_FLAG), fill = new Paint(Paint.ANTI_ALIAS_FLAG), edge = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -35,6 +35,7 @@ final class HudBar extends View {
         u = dp; textSp = 12 * c.getResources().getDisplayMetrics().scaledDensity;
         text.setColor(0xF2FFFFFF); text.setTextSize(textSp);
         text.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        baseHeight = Math.max(HEIGHT_DP * dp, text.descent() - text.ascent() + 2 * dp);
         line.setStyle(Paint.Style.STROKE); line.setColor(0xF2FFFFFF); line.setStrokeWidth(1.2f * dp); line.setStrokeCap(Paint.Cap.ROUND);
         fill.setColor(0xF2FFFFFF);
         edge.setStyle(Paint.Style.STROKE); edge.setColor(0xFF000000); edge.setStrokeWidth(1.6f * dp); edge.setStrokeJoin(Paint.Join.ROUND);
@@ -45,6 +46,7 @@ final class HudBar extends View {
     /** the size of everything in the bar, in pixels per dp: 1 dp, or more where the screen leaves room (setScale) */
     private float u;
     private final float textSp;
+    private final float baseHeight;
 
     /** Draws the bar and its contents {@code scale} times their normal size (1 or more). */
     void setScale(float scale) {
@@ -59,8 +61,10 @@ final class HudBar extends View {
     /** the size factor setScale chose (1 or more) */
     float scale() { return u / dp; }
 
+    float baseHeight() { return baseHeight; }
+
     /** the bar's height in pixels at its current scale */
-    int barHeight() { return Math.round(HEIGHT_DP * u); }
+    int barHeight() { return Math.round(baseHeight * scale()); }
 
     /** the width its time takes on the left, at its widest, plus a gap, in pixels */
     float leftSide() { return 10 * u + text.measureText("00:00 PM") + 8 * u; }

@@ -12,11 +12,9 @@ import java.util.Set;
 
 /**
  * What the game picker shows on the top screen for a game, from the player's own game file
- * (crates/zakuro-android/src/backdrop.rs): a backdrop from the game's own pictures, already blurred (it is blurred
- * once, when it is read, never while the picker draws), the game's title logo, and its HOME Menu details. Read once,
- * when the game is set up or the first time the picker sees it, and kept in files/emblem/backdrop/&lt;title&gt;.
- * Where the game has an HD texture pack, what the pack draws in place of the backdrop and logo is kept beside them
- * (-hd), and shown while the game's HD textures are on. Read again when the pack changes. Nothing of any game comes
+ * (crates/zakuro-android/src/backdrop.rs): the game's title logo and its HOME Menu details. Read once, when the
+ * game is set up or the first time the picker sees it, and kept in files/emblem/backdrop/&lt;title&gt;. Where the
+ * game has an HD texture pack, what the pack draws in place of the logo is kept beside it (-hd), and shown while the game's HD textures are on. Read again when the pack changes. Nothing of any game comes
  * with the app.
  *
  * <p>Holds no pictures itself: the picker owns the bitmaps it loads and lets them go when a game starts.
@@ -27,13 +25,15 @@ final class Backdrop {
 
     private static final String TAG = "EmblemDS";
     /**
-     * Written once the game was read, found or not (a game without a known backdrop isn't read again), holding the
+     * Written once the game was read, found or not (a game without a known logo isn't read again), holding the
      * stamp of what it was read from.
      */
     private static final String DONE = "read";
 
     /** Null when the game was read, else why not. textures: the game's texture pack folder, or "" without one. */
-    private static native String nativeExtract(String rom, String backdrop, String logo, String info, String textures, String hdBackdrop, String hdLogo);
+    private static native String nativeExtract(String rom, String logo, String info, String textures, String hdLogo);
+    /** What earlier versions wrote: a blurred picture of the game, which the picker no longer shows. */
+    private static final String[] RETIRED = {"backdrop.bin", "backdrop-hd.bin"};
 
     /** Titles being read right now, so a picker that resumes again doesn't start a second read. */
     private static final Set<String> reading = new HashSet<>();
@@ -88,12 +88,16 @@ final class Backdrop {
             // taken before reading: a pack that changes meanwhile is read next time
             String stamp = stamp(c, id);
             File textures = textures(c, id);
-            String problem = nativeExtract(rom.getPath(), new File(folder, "backdrop.bin").getPath(),
-                    new File(folder, "logo.bin").getPath(), new File(folder, "info.txt").getPath(),
-                    textures == null ? "" : textures.getPath(), new File(folder, "backdrop-hd.bin").getPath(),
+            String problem = nativeExtract(rom.getPath(), new File(folder, "logo.bin").getPath(),
+                    new File(folder, "info.txt").getPath(), textures == null ? "" : textures.getPath(),
                     new File(folder, "logo-hd.bin").getPath());
             if (problem != null) return log(id, problem);
+            for (String name : RETIRED) {
+                File old = new File(folder, name);
+                if (old.exists() && !old.delete()) log(id, "can't remove " + old);
+            }
             Files.write(new File(folder, DONE).toPath(), stamp.getBytes(StandardCharsets.UTF_8));
+            EmblemGames.rename(c, id, Compat.name(c, id, info(c, id).get("name")));
             return null;
         } catch (Exception e) {
             return log(id, e.toString());
@@ -113,8 +117,6 @@ final class Backdrop {
         return problem;
     }
 
-    /** The blurred backdrop (about 200x120: shown stretched, it is soft anyway), or null. */
-    static Bitmap backdrop(Context c, String id) { return read(picture(c, id, "backdrop")); }
     /** The game's title logo (light lettering with alpha), or null. */
     static Bitmap logo(Context c, String id) { return read(picture(c, id, "logo")); }
 

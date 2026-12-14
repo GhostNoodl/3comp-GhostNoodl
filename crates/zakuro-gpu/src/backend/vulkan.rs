@@ -9,13 +9,14 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use super::framegen::{self, FrameGen, FrameGenOptions};
 use super::vulkan_overlay::OverlayPainter;
-use super::{place_configured, GpuScreen, Overlay, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, Shown, Stereo, StereoMode, Viewport};
+use super::{part_of, place_configured, GpuScreen, Panel, Overlay, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, Shown, Stereo, StereoMode, Viewport};
 use crate::raster::hardware::{can_render, render_device};
 use crate::SharedDevice;
 
 const VERTEX_SPIRV: &[u8] = include_bytes!("../../shaders/present.vert.spv");
 const FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/present.frag.spv");
 const STEREO_FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/present_stereo.frag.spv");
+const PANEL_FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/present_panel.frag.spv");
 
 /// byte offset of the vertex shader's push constants
 const VERT_CONSTANTS_OFFSET: u32 = 0;
@@ -28,6 +29,8 @@ const FRAG_CONSTANTS_OFFSET: u32 = 16;
 /// for 3D how the eyes show and the right eye's place in its image.
 const CONSTANTS: u32 = 36;
 const STEREO_CONSTANTS: u32 = 80;
+/// a panel's: the screen's, then its veil.
+const PANEL_CONSTANTS: u32 = CONSTANTS + 4;
 
 /// how many frames may be recorded before waiting on the oldest.
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -158,6 +161,9 @@ pub struct VulkanPresenter {
     stereo_pipeline_layout: vk::PipelineLayout,
     stereo_pipeline: vk::Pipeline,
     stereo_sets: Vec<vk::DescriptorSet>,
+    /// what draws a panel, a piece of a screen blended by its premultiplied alpha.
+    panel_pipeline_layout: vk::PipelineLayout,
+    panel_pipeline: vk::Pipeline,
     sampler: vk::Sampler,
     /// a set per frame in flight and screen, pointed at the renderer's
     /// images when screens are drawn straight from them.
@@ -201,6 +207,10 @@ pub struct VulkanPresenter {
     swap_screens: bool,
     /// the bottom screen at the window's bottom edge (`dock_bottom`)
     dock_bottom: bool,
+    /// the screens at a portrait window's top edge (`dock_top`)
+    dock_top: bool,
+    /// pieces of the bottom screen drawn over the top one.
+    panels: Vec<Panel>,
     /// set when the swapchain no longer matches the window.
     stale: bool,
     /// frame generation wanted for now, and the graph once the first picture gave its size.
@@ -210,10 +220,11 @@ pub struct VulkanPresenter {
 }
 
 impl VulkanPresenter {
-    pub fn set_geometry(&mut self, stretch: bool, swap_screens: bool, dock_bottom: bool) {
+    pub fn set_geometry(&mut self, stretch: bool, swap_screens: bool, dock_bottom: bool, dock_top: bool) {
         self.stretch = stretch;
         self.swap_screens = swap_screens;
         self.dock_bottom = dock_bottom;
+        self.dock_top = dock_top;
     }
     pub fn new(
         window: &(impl HasDisplayHandle + HasWindowHandle),
@@ -348,7 +359,10 @@ impl VulkanPresenter {
         };
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         let sharing = if shared.is_some() { ", the renderer's device too" } else { "" };
-        log::info!("Vulkan on {}{sharing}", name.to_string_lossy());
+        // driver and API versions name the driver build in a bug report (Qualcomm and Mali pack theirs as Vulkan versions)
+        let version = |v: u32| format!("{}.{}.{}", vk::api_version_major(v), vk::api_version_minor(v), vk::api_version_patch(v));
+        log::info!("Vulkan on {}{sharing}, driver {} (0x{:08X}), API {}, vendor 0x{:04X} device 0x{:04X}", name.to_string_lossy(),
+            version(properties.driver_version), properties.driver_version, version(properties.api_version), properties.vendor_id, properties.device_id);
 
         let swapchain_device = ash::khr::swapchain::Device::new(&instance, &device);
         let surface_format = choose_format(&surface_instance, physical_device, surface)?;
@@ -356,10 +370,12 @@ impl VulkanPresenter {
 
         let descriptor_layout = create_descriptor_layout(&device, 1)?;
         let (pipeline_layout, pipeline) =
-            create_pipeline(&device, render_pass, descriptor_layout, FRAGMENT_SPIRV, CONSTANTS)?;
+            create_pipeline(&device, render_pass, descriptor_layout, FRAGMENT_SPIRV, CONSTANTS, false)?;
         let stereo_layout = create_descriptor_layout(&device, 2)?;
         let (stereo_pipeline_layout, stereo_pipeline) =
-            create_pipeline(&device, render_pass, stereo_layout, STEREO_FRAGMENT_SPIRV, STEREO_CONSTANTS)?;
+            create_pipeline(&device, render_pass, stereo_layout, STEREO_FRAGMENT_SPIRV, STEREO_CONSTANTS, false)?;
+        let (panel_pipeline_layout, panel_pipeline) =
+            create_pipeline(&device, render_pass, descriptor_layout, PANEL_FRAGMENT_SPIRV, PANEL_CONSTANTS, true)?;
         let srgb = matches!(surface_format.format, vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB);
         let overlay = OverlayPainter::new(&device, render_pass, FRAMES_IN_FLIGHT, srgb)?;
 
@@ -523,6 +539,8 @@ impl VulkanPresenter {
             stereo_layout,
             stereo_pipeline_layout,
             stereo_pipeline,
+            panel_pipeline_layout,
+            panel_pipeline,
             stereo_sets,
             sampler,
             gpu_sets,
@@ -550,6 +568,8 @@ impl VulkanPresenter {
             stretch: false,
             swap_screens: false,
             dock_bottom: false,
+            dock_top: false,
+            panels: Vec::new(),
             stale: false,
             frame_generation: None,
             framegen: None,
@@ -1055,16 +1075,19 @@ impl VulkanPresenter {
             // each screen's set and place in its image
             let crop = |index: usize| match sources[index] {
                 Source::Nothing => None,
-                Source::Own => Some((self.screens[index].descriptor, WHOLE)),
+                Source::Own => Some((self.screens[index].descriptor, WHOLE, false)),
                 Source::Gpu(gpu) => {
                     let [x, y, width, height] = gpu.area;
                     let [left, top, right, bottom] = gpu.bounds;
-                    Some((self.gpu_sets[self.frame][index], [x, y, width, height, left, top, right, bottom]))
+                    Some((self.gpu_sets[self.frame][index], [x, y, width, height, left, top, right, bottom], gpu.transposed))
                 }
             };
             let mut places = place_configured(self.extent.width, self.extent.height, self.arrangement, self.orientation, self.top_width, self.integer, self.stereo, right, self.stretch, self.swap_screens);
             if self.dock_bottom {
                 super::dock_bottom(&mut places, self.extent.height);
+            }
+            if self.dock_top {
+                super::dock_top(&mut places, self.extent.width, self.extent.height);
             }
             for (viewport, shown) in places {
                 let index = match shown {
@@ -1072,12 +1095,12 @@ impl VulkanPresenter {
                     Shown::Bottom => 1,
                     Shown::Right => 2,
                 };
-                let Some((descriptor, area)) = crop(index) else { continue };
+                let Some((descriptor, area, transposed)) = crop(index) else { continue };
                 let mut constants: Vec<u8> = area.iter().flat_map(|c| c.to_le_bytes()).collect();
                 constants.extend_from_slice(&self.filter.mode().to_le_bytes());
                 let (pipeline, layout, set) = if shown == Shown::Both {
                     // then how the eyes show, and the right eye's place
-                    let Some((_, right)) = crop(2) else { continue };
+                    let Some((_, right, _)) = crop(2) else { continue };
                     let stereo = if self.stereo.mode == StereoMode::Anaglyph { 1i32 } else { 2 };
                     for word in [stereo, self.stereo.swap as i32, 0] {
                         constants.extend_from_slice(&word.to_le_bytes());
@@ -1090,9 +1113,37 @@ impl VulkanPresenter {
                 set_viewport(device, command_buffer, viewport, self.extent);
                 device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, pipeline);
                 device.cmd_bind_descriptor_sets(command_buffer, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[set], &[]);
-                device.cmd_push_constants(command_buffer, layout, vk::ShaderStageFlags::VERTEX, VERT_CONSTANTS_OFFSET, &self.orientation.clockwise_angle().to_le_bytes());
+                let vertex: Vec<u8> = [self.orientation.clockwise_angle() as i32, transposed as i32].iter().flat_map(|c| c.to_le_bytes()).collect();
+                device.cmd_push_constants(command_buffer, layout, vk::ShaderStageFlags::VERTEX, VERT_CONSTANTS_OFFSET, &vertex);
                 device.cmd_push_constants(command_buffer, layout, vk::ShaderStageFlags::FRAGMENT, FRAG_CONSTANTS_OFFSET, &constants);
                 device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                // the panels over each top screen drawn, upright only: their places are the top screen's own.
+                // a top screen the bottom one floats over is dimmed first, by a veil over all of it
+                let veil = if self.arrangement.floats_bottom() { super::FLOAT_VEIL } else { 0.0 };
+                if shown != Shown::Bottom && self.orientation == ScreenOrientation::North && (!self.panels.is_empty() || veil > 0.0) {
+                    if let Some((descriptor, area, transposed)) = crop(1) {
+                        device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, self.panel_pipeline);
+                        device.cmd_bind_descriptor_sets(command_buffer, vk::PipelineBindPoint::GRAPHICS, self.panel_pipeline_layout, 0, &[descriptor], &[]);
+                        device.cmd_push_constants(command_buffer, self.panel_pipeline_layout, vk::ShaderStageFlags::VERTEX, VERT_CONSTANTS_OFFSET, &vertex);
+                        if veil > 0.0 {
+                            let mut constants: Vec<u8> = area.iter().flat_map(|c| c.to_le_bytes()).collect();
+                            constants.extend_from_slice(&self.filter.mode().to_le_bytes());
+                            constants.extend_from_slice(&veil.to_le_bytes());
+                            set_viewport(device, command_buffer, viewport, self.extent);
+                            device.cmd_push_constants(command_buffer, self.panel_pipeline_layout, vk::ShaderStageFlags::FRAGMENT, FRAG_CONSTANTS_OFFSET, &constants);
+                            device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                        }
+                        for panel in &self.panels {
+                            let part = part_of(area, transposed, panel.source_rect());
+                            let mut constants: Vec<u8> = part.iter().flat_map(|c| c.to_le_bytes()).collect();
+                            constants.extend_from_slice(&self.filter.mode().to_le_bytes());
+                            constants.extend_from_slice(&0f32.to_le_bytes());
+                            set_viewport(device, command_buffer, panel.viewport(viewport), self.extent);
+                            device.cmd_push_constants(command_buffer, self.panel_pipeline_layout, vk::ShaderStageFlags::FRAGMENT, FRAG_CONSTANTS_OFFSET, &constants);
+                            device.cmd_draw(command_buffer, 3, 1, 0, 0);
+                        }
+                    }
+                }
             }
 
             painter.draw(device, command_buffer, self.frame, overlay, self.extent);
@@ -1298,6 +1349,11 @@ impl Presenter for VulkanPresenter {
         self.top_width = width;
     }
 
+    fn set_panels(&mut self, panels: &[Panel]) {
+        self.panels.clear();
+        self.panels.extend_from_slice(panels);
+    }
+
     fn set_scaling(&mut self, filter: ScreenFilter, integer: bool) {
         self.filter = filter;
         self.integer = integer;
@@ -1338,6 +1394,8 @@ impl Drop for VulkanPresenter {
             self.device.destroy_pipeline_layout(self.pipeline_layout, None);
             self.device.destroy_pipeline(self.stereo_pipeline, None);
             self.device.destroy_pipeline_layout(self.stereo_pipeline_layout, None);
+            self.device.destroy_pipeline(self.panel_pipeline, None);
+            self.device.destroy_pipeline_layout(self.panel_pipeline_layout, None);
             self.device.destroy_descriptor_set_layout(self.stereo_layout, None);
             self.device
                 .destroy_descriptor_pool(self.descriptor_pool, None);
@@ -1499,6 +1557,7 @@ fn create_pipeline(
     descriptor_layout: vk::DescriptorSetLayout,
     fragment_spirv: &[u8],
     constants_size: u32,
+    blended: bool,
 ) -> Result<(vk::PipelineLayout, vk::Pipeline), PresentError> {
     let vertex = create_shader_module(device, VERTEX_SPIRV)?;
     let fragment = create_shader_module(device, fragment_spirv)?;
@@ -1508,7 +1567,7 @@ fn create_pipeline(
         vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::VERTEX)
         .offset(VERT_CONSTANTS_OFFSET)
-        .size(4),
+        .size(8),
         vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::FRAGMENT)
         .offset(FRAG_CONSTANTS_OFFSET)
@@ -1548,8 +1607,16 @@ fn create_pipeline(
         .line_width(1.0);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    // a panel's colour comes premultiplied by its alpha, laid over what is there
     let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
-        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        .color_write_mask(vk::ColorComponentFlags::RGBA)
+        .blend_enable(blended)
+        .src_color_blend_factor(vk::BlendFactor::ONE)
+        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .alpha_blend_op(vk::BlendOp::ADD)];
     let blend =
         vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
     let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];

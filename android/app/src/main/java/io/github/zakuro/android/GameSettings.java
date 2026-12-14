@@ -44,8 +44,9 @@ final class GameSettings {
         return new Setting(group, key, label, value, min, max, null, help);
     }
     static final Setting[] ALL = {
+        flag("Display", "half_res_bottom", "Half-res bottom screen", false, "At 2× and 4× resolution, draw the bottom screen at half of it (1× and 2×), which saves GPU time. Does nothing at 1× and 3×. Requires restart."),
         flag("Display", "dual_display", "Bottom screen on second display", false, "Top screen on this display, bottom screen on a connected presentation display. Disconnecting restores the selected layout. Swap screens reverses the routing."),
-        choice("Display", "layout", "Screen layout", "stacked", "stacked|side_by_side|large_top|top_only|bottom_only", "Choose how the two screens share the display."),
+        choice("Display", "layout", "Screen layout", "stacked", "stacked|side_by_side|large_top|top_only|bottom_only|one_screen", "Choose how the two screens share the display."),
         flag("Display", "swap_screens", "Swap top and bottom screens", false, "Exchange their positions in the selected layout."),
         flag("Display", "external_stretch", "Fill second display", false, "Fill the physical second display independently of the main display. Can change the picture proportions."),
         choice("Display", "orientation", "Display orientation", "landscape", "auto|landscape|portrait", "Automatic follows device rotation. Landscape and Portrait follow the sensor within the selected orientation."),
@@ -56,12 +57,13 @@ final class GameSettings {
         flag("Display", "show_fps", "Show FPS", false, "Updates the in-game status overlay once a second."),
         flag("Display", "show_clock", "Show clock", true, "Show the device's local time during play."),
         flag("Display", "show_battery", "Show battery level", false, "Show battery percentage and charging status in the game HUD."),
-        flag("Display", "device_hud", "Device HUD", false, "ExaltDS: the time, battery and network in a thin bar on the bottom screen of a second display (top right on one screen). On a bottom screen taller than 4:3, the game's picture moves down to make room for the bar."),
+        flag("Display", "device_hud", "Device HUD", false, "The time, battery and network in a thin bar on the bottom screen of a second display (top right on one screen). On a bottom screen taller than 4:3, the game's picture moves down to make room for the bar."),
         choice("Display", "stereo", "Stereoscopic 3D", "off", "off|anaglyph|side_by_side|half_side_by_side|interlaced", "Requires a game that draws both eyes. Anaglyph uses red/cyan glasses."),
         number("Display", "slider_3d", "3D depth", 0f, 0, 1, "The emulated console's 3D slider; leave at zero for a flat picture."),
         flag("Display", "stereo_swap", "Swap 3D eyes", false, "Exchange left and right eye images."),
         number("Performance", "speed_limit", "Game speed limit (%)", 100, 0, 400, "100% runs at the game's intended speed. Higher values allow faster emulation; 0 removes the limit. Actual speed depends on the device and game."),
-        number("Performance", "fast_forward_speed", "Fast-forward speed (hold button, %)", 150, 0, 400, "Hold your mapped Fast-forward button for this speed. Release it to restore the normal speed setting. 0 is unlimited."),
+        number("Performance", "fast_forward_max", "Fast forward: max speed", 3, 2, 3, "The fastest fast forward goes, as a multiple of the game's speed. The right trigger (or the on-screen button) speeds up; the left trigger slows down (in the One screen layout it shows the touch screen instead). Actual speed depends on the device and game."),
+        choice("Performance", "fast_forward_mode", "Fast forward: trigger", "toggle", "toggle|hold", "Toggle: each press of the right trigger steps up a speed (2×, then 3×) and the left trigger steps back down; with nothing bound to slow down (as in the One screen layout), the right trigger goes round from the fastest speed back to normal. Hold: the max speed for as long as the trigger is held."),
         number("Performance", "frame_cap", "Frame rate cap", 60, 0, 240, "Limits pictures presented per second. Zero is unlimited. This does not speed up the game's clock."),
         flag("Performance", "vsync_pacing", "Pace to display refresh (vsync)", true, "At normal speed and the 60 FPS cap, present on each display refresh for even frame times; fast-forward still presents freely. Turn off for the 0.1.8 mailbox behavior. Takes effect immediately."),
         flag("Performance", "request_wait_idle", "Service requests wait for the reply even when idle", false, "Off: a request to a system service is answered at once when no other game thread could run, so the core no longer waits on the GPU for every request. On brings back the old wait, to compare. Requires restart."),
@@ -74,7 +76,7 @@ final class GameSettings {
         flag("Performance", "warm_vertex_programs", "Warm up vertex programs at launch", true, "Remember the CPU vertex programs this game used and compile them in the background when it starts, so attacks and cutscenes seen before don't stutter. Turn off only to compare. Requires restart."),
         flag("Performance", "warm_pipelines", "Warm up GPU pipelines at launch", true, "Remember the GPU pipelines this game used and create them in the background when it starts. Turn off only to compare. Requires restart."),
         flag("Performance", "custom_driver", "Use selected custom Vulkan driver", false, "Requires an imported ARM64 Android Vulkan driver and packaged native driver support. Restart after changing. Driver compatibility depends on your GPU."),
-        choice("Controls", "button_mapping", "Face button layout", "nintendo", "nintendo|xbox", "Choose Nintendo positions or Xbox button labels."),
+        choice("Button mapping", "button_mapping", "Swap A/B and X/Y", "nintendo", "nintendo|xbox", "Swaps the controller's A with B and X with Y, as an Xbox-style layout needs. Buttons you bind yourself below are not swapped."),
         choice("Controls", "left_stick", "Left stick", "circle_pad", "circle_pad|dpad", "Map the physical left stick to the Circle Pad or D-pad."),
         choice("Controls", "right_stick", "Right stick", "c_stick", "c_stick|cursor", "Use the C-stick or move a cursor on the bottom screen."),
         number("Controls", "deadzone", "Stick dead zone", 0.15f, 0, 0.9f, "Ignore small stick movement around the center."),
@@ -83,6 +85,7 @@ final class GameSettings {
         flag("Controls", "touch_controls", "Show touch controls", false,"On-screen buttons and sticks. The unoccupied game surface still accepts bottom-screen touches."),
         flag("Controls", "touch_auto_hide", "Hide touch controls with a gamepad", true, "Automatically hide on-screen buttons and sticks while an Android gamepad or joystick is connected."),
         flag("Controls", "show_pause_button", "Show pause button", false, "An on-screen Pause button in the top-right corner. Back or the controller's menu button pauses either way."),
+        flag("Controls", "touch_screen_button", "Show the Touch screen button", true, "In the One screen layout, an on-screen button that shows or hides the bottom screen. Move or size it in Edit touch controls. A controller's L2 does the same by default."),
         flag("Motion", "motion_enabled", "Use device motion", true, "Use the handheld's accelerometer and gyroscope when available. Hold still briefly after resuming."),
         number("Motion", "gyro_sensitivity", "Gyroscope sensitivity", 1f, 0, 5, "Scales rotation input; does not change gravity."),
         flag("Motion", "gyro_invert_x", "Invert gyro pitch", false, "Reverse rotation around the X axis."),
@@ -100,7 +103,8 @@ final class GameSettings {
         flag("Audio", "low_latency_audio", "Low-latency sound output", false, "Ask Android for its fast audio path, which plays sound sooner after the game makes it. On the AYN Thor a system equalizer blocks that path, so this changes nothing there. Requires restart."),
         number("System", "region", "Console region", -1, -1, 6, "Automatic uses the game's own region."),
         number("System", "language", "Console language", 1, 0, 11, "Games only provide languages included in their release."),
-        flag("System", "new_3ds", "Emulate New Nintendo 3DS", false, "Changes the emulated console model and extra controls. Requires a restart."),
+        flag("System", "new_3ds", "New 3DS Mode", false, "Changes the emulated console model and extra controls. Requires a restart."),
+        flag("System", "skip_cutscenes", "Skip cutscenes (Start)", false, "Pokémon Sun, Moon, Ultra Sun and Ultra Moon: press Start during a cutscene to jump to its end. The story goes on as if it had played. Requires a restart."),
         flag("System", "bonus_box", "Unlock bonus box content", true, "Fire Emblem Awakening: every SpotPass bonus team, item, map and Double Duel challenger in Wireless > Bonus Box, as if delivered. A save keeps what it received. Requires a restart."),
         flag("Advanced", "hardware_renderer", "Hardware 3D renderer", true, "Use GPU rendering. Disable for the upstream software 3D renderer. Vulkan still presents the screens; HD textures, resolution scaling and interpolation require hardware rendering."),
         flag("Advanced", "aot", "Use compiled native game code", true, "Recommended. Turn off to use the interpreter for troubleshooting; it can be considerably slower."),
@@ -123,7 +127,7 @@ final class GameSettings {
         flag("Advanced", "gpu_readback", "GPU screen readback", false, "Troubleshooting: copy the GPU screens back before presenting instead of sharing GPU images. Can reduce performance."),
         flag("Advanced", "turnip_sysmem", "Turnip: render in system memory", false, "Custom Mesa/Turnip drivers only (TU_DEBUG=sysmem). Testing option for a black block in a screen corner; may cost performance. Requires restart."),
     };
-    static final String[] BINDING_TARGETS = {"fast_forward","a","b","x","y","l","r","zl","zr","start","select","up","down","left","right","none","motion_gate"};
+    static final String[] BINDING_TARGETS = {"fast_forward","fast_forward_down","touch_screen","quick_save","quick_load","a","b","x","y","l","r","zl","zr","start","select","up","down","left","right","none","motion_gate"};
     final String id;
     String name;
     String driver = "";
@@ -164,7 +168,7 @@ final class GameSettings {
     }
     static GameSettings load(Context context, String id) {
         GameSettings settings = from(preferences(context).getAll(), id);
-        if (Exalt.is(context)) { settings.secondDisplayOnce(context); settings.deviceHudOnce(context); }
+        if (Exalt.is(context)) { settings.secondDisplayOnce(context); settings.deviceHudOnce(context); settings.oneScreenOnce(context); settings.newConsoleOnce(context); }
         return settings;
     }
     /**
@@ -174,7 +178,7 @@ final class GameSettings {
      */
     /** ExaltDS: the device HUD took the place of its clock switch; once per game, it starts as the clock was. */
     private void deviceHudOnce(Context context) {
-        String marker = id + ".device_hud_from_clock";
+        String marker = id + DEVICE_HUD_ONCE;
         SharedPreferences preferences = preferences(context);
         if (preferences.getBoolean(marker, false)) return;
         boolean on = flag("show_clock");
@@ -182,12 +186,62 @@ final class GameSettings {
         preferences.edit().putBoolean(id + ".advanced.device_hud", on).putBoolean(marker, true).commit();
     }
     private void secondDisplayOnce(Context context) {
-        String marker = id + ".dual_display_auto";
+        String marker = id + DUAL_DISPLAY_ONCE;
         SharedPreferences preferences = preferences(context);
         if (preferences.getBoolean(marker, false) || !hasSecondDisplay(context)) return;
         values.put("dual_display", true);
         preferences.edit().putBoolean(id + ".advanced.dual_display", true).putBoolean(marker, true).commit();
         android.util.Log.i("Zakuro", "Second display found: bottom screen on second display turned on for " + id);
+    }
+    /**
+     * ExaltDS on a phone (isPhone): once per game, the game turns with the phone (orientation auto) and has the touch
+     * controls (TouchControls), where the player has not chosen either already. A later change is kept.
+     */
+    private void oneScreenOnce(Context context) {
+        String marker = id + ONE_SCREEN_ONCE;
+        SharedPreferences preferences = preferences(context);
+        if (preferences.getBoolean(marker, false) || !isPhone(context)) return;
+        SharedPreferences.Editor edit = preferences.edit().putBoolean(marker, true);
+        String orientation = id + ".advanced.orientation", touch = id + ".advanced.touch_controls";
+        if (!preferences.contains(orientation)) { values.put("orientation", "auto"); edit.putString(orientation, "auto"); }
+        if (!preferences.contains(touch)) { values.put("touch_controls", true); edit.putBoolean(touch, true); }
+        edit.commit();
+    }
+    /**
+     * A phone: one screen and no gamepad. A handheld with built-in controls (an RP6, or a Thor or Duo whose second display
+     * is not up yet) is not one. Built-in and plugged-in pads can't be told apart (the RP6's reports itself external), so
+     * a phone with a controller connected at the first load is not one either.
+     */
+    static boolean isPhone(Context context) {
+        if (hasSecondDisplay(context)) return false;
+        for (int deviceId : android.view.InputDevice.getDeviceIds()) {
+            android.view.InputDevice device = android.view.InputDevice.getDevice(deviceId);
+            if (device != null && !device.isVirtual() && device.supportsSource(android.view.InputDevice.SOURCE_GAMEPAD)) return false;
+        }
+        return true;
+    }
+    /**
+     * A title that only reads the C-stick as a New 3DS (EmblemGames.NEEDS_NEW_3DS_FOR_C_STICK) starts with that console
+     * model on. Only once per game, so a game set up before gets it too and, if the player turns it off, it stays off.
+     */
+    private void newConsoleOnce(Context context) {
+        String marker = id + NEW_CONSOLE_ONCE;
+        SharedPreferences preferences = preferences(context);
+        if (preferences.getBoolean(marker, false)) return;
+        SharedPreferences.Editor edit = preferences.edit().putBoolean(marker, true);
+        if (EmblemGames.NEEDS_NEW_3DS_FOR_C_STICK.contains(id)) {
+            values.put("new_3ds", true);
+            edit.putBoolean(id + ".advanced.new_3ds", true);
+            android.util.Log.i("Zakuro", "New 3DS model turned on for " + id + ", which reads the C-stick only as one");
+        }
+        edit.commit();
+    }
+    private static final String DEVICE_HUD_ONCE = ".device_hud_from_clock", DUAL_DISPLAY_ONCE = ".dual_display_auto",
+            ONE_SCREEN_ONCE = ".one_screen_auto", NEW_CONSOLE_ONCE = ".new_3ds_auto";
+    /** For a reset: the next load makes the once-per-game choices above again. */
+    static void forgetOnce(Context context, String id) {
+        preferences(context).edit().remove(id + DEVICE_HUD_ONCE).remove(id + DUAL_DISPLAY_ONCE).remove(id + ONE_SCREEN_ONCE)
+                .remove(id + NEW_CONSOLE_ONCE).commit();
     }
     static boolean hasSecondDisplay(Context context) {
         android.hardware.display.DisplayManager displays = context.getSystemService(android.hardware.display.DisplayManager.class);
@@ -229,8 +283,7 @@ final class GameSettings {
     }
     void apply(Intent intent, File version) {
         intent.putExtra("game_id", id); intent.putExtra("game_name", name);
-        // the runtime loads HD movies under the same switch as a texture pack, so movies alone must turn it on too
-        intent.putExtra("resolution", resolution); intent.putExtra("texture_packs", textures && (hasTextures(version, id) || hasMovies(version, id)));
+        intent.putExtra("resolution", resolution); intent.putExtra("texture_packs", textures && hasTextures(version, id));
         intent.removeExtra("driver_dir"); intent.removeExtra("driver_name");
         if (flag("custom_driver")) {
             File folder = new File(new File(version.getParentFile().getParentFile(),"drivers"),driver);

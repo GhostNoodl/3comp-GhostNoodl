@@ -18,6 +18,8 @@ lz4_flex = "0.14.0"
 # the vertex-shading workers, whose threads join the performance hint session; Recall Fate's
 # checkpoints hash memory and compress on them
 rayon.workspace = true
+# setup's build cache: the keys of the objects kept from the last build, and what the app compiles into a title
+sha2 = "0.10"
 
 [dev-dependencies]
 zakuro-gpu = { path = "../zakuro-gpu", default-features = false }
@@ -25,6 +27,7 @@ zakuro-core = { path = "../zakuro-core" }
 # cart_art's real_dumps test reads dumps as setup and the picker do
 zakuro-fs = { path = "../zakuro-fs" }
 exalt-mods = { path = "../exalt-mods" }
+oras-mods = { path = "../oras-mods" }
 # backdrop's texture-pack look-up logs what it found
 log = "0.4"
 # backdrop's tests write a texture pack's picture
@@ -35,6 +38,8 @@ android-activity = { version = "0.6", features = ["native-activity"] }
 ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
 libloading = "0.8"
 jni = "0.21"
+# the flight log's ring file (flight.rs), mapped so its lines outlive a crash
+memmap2.workspace = true
 log = "0.4"
 ndk = { version = "0.9", features = ["audio", "media", "rwh_06", "api-level-28"] }
 ndk-sys = "0.6"
@@ -44,5 +49,7 @@ zakuro-core = { path = "../zakuro-core" }
 zakuro-gpu = { path = "../zakuro-gpu", features = ["vulkan"] }
 # ExaltDS's setup: the mod layers and the game code, built on the device
 exalt-mods = { path = "../exalt-mods" }
-recomp3ds = { git = "https://github.com/fearkov/3dsrecomp", rev = "730fbac3b104a904d1a3d2faab8b3c903fad7a09" }
+# Omega Ruby and Alpha Sapphire game-code overrides
+oras-mods = { path = "../oras-mods" }
+recomp3ds = { git = "https://github.com/teton-dev/3dsrecomp", rev = "e5d98af23f72bcfe878ea0941ac81a57d32a8d1c" }
 zakuro-fs = { path = "../zakuro-fs" }

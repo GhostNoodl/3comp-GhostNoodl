@@ -332,6 +332,7 @@ impl System {
         }
 
         // all of it read, the console takes it
+        self.states_loaded += 1;
         let phys = &mut self.memory.phys;
         for (memory, store) in memories.iter().zip([&mut phys.fcram, &mut phys.vram, &mut phys.dsp_ram, &mut phys.axi_wram]) {
             store.copy_from_slice(memory);
@@ -509,6 +510,10 @@ mod tests {
         assert!(system.load_state(&state).is_err());
         assert!(system.load_state(b"nothing").is_err());
         assert_eq!(system.cpu.regs[0], 5);
+        assert_eq!(system.states_loaded, 0, "nothing was put in place");
+        system.kernel.program_id = system_with_thread().0.kernel.program_id;
+        system.load_state(&state).unwrap();
+        assert_eq!(system.states_loaded, 1);
     }
 
     /// loading anyway (Files::Trust) only skips the marks: a state of another game, or not a

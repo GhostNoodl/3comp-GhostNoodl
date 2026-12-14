@@ -3,16 +3,17 @@ use crate::{
     bridge::{self, Command},
     geometry,
     input::Input,
-    pacing::{emulation_rates, held_at_60, next_deadline, outruns_60, Repeats, PACE_WINDOW},
+    pacing::{emulation_rates, held_at_60, next_deadline, outruns_60, percentiles, Repeats, TwinRest, PACE_WINDOW},
     presentation::cpu_pixels,
     platform,
     sensors::Sensors,
-    settings::{Advanced, RightStick},
+    settings::{Advanced, Binding, Layout, RightStick},
 };
 use android_activity::{
-    input::{Axis, InputEvent, KeyAction, MotionAction, Source},
+    input::{Axis, InputEvent, KeyAction, MotionAction, MotionEvent, Pointer, Source},
     AndroidApp, InputStatus, MainEvent, PollEvent,
 };
+use ndk::audio::AudioPerformanceMode;
 use ndk::native_window::NativeWindow;
 use raw_window_handle::{
     AndroidDisplayHandle, DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle,
@@ -97,6 +98,11 @@ struct Surface {
     /// the renderer's pictures the last present showed (top, bottom, right eye), when all of
     /// its screens came straight from the GPU: a present with the same ones only repeats it.
     last_pictures: Option<[Option<(u64, [u32; 4], u64)>; 3]>,
+    /// a Gen 6 battle's buttons over the top screen (the one-screen layout): where a touch on
+    /// each goes, their picture, and the spot of the game's touch screen being touched.
+    panels: Vec<zakuro_gpu::Panel>,
+    buttons: oras_mods::one_screen::BattleButtons,
+    button_touch: Option<(u16, u16)>,
 }
 impl Surface {
     fn new(window: NativeWindow, settings: &Advanced, entry: ash::Entry) -> Result<Self, String> {
@@ -118,6 +124,9 @@ impl Surface {
             cursor_texture: false,
             cpu_images: [None, None, None],
             last_pictures: None,
+            panels: Vec::new(),
+            buttons: Default::default(),
+            button_touch: None,
         };
         surface.configure(settings);
         Ok(surface)
@@ -143,6 +152,9 @@ impl Surface {
             cursor_texture: false,
             cpu_images: [None, None, None],
             last_pictures: None,
+            panels: Vec::new(),
+            buttons: Default::default(),
+            button_touch: None,
         };
         surface.configure(settings);
         Ok(surface)
@@ -171,7 +183,14 @@ impl Surface {
             .set_scaling(geometry::filter(settings), settings.integer_scale);
         self.presenter.set_stereo(geometry::stereo(settings));
         self.presenter
-            .set_geometry(settings.stretch, settings.swap_screens, settings.dock_bottom);
+            .set_geometry(settings.stretch, geometry::swapped(settings), settings.dock_bottom, settings.phone_layouts.is_some());
+    }
+    /// ExaltDS on a phone: the layout for this window's shape (geometry::follow_window), placed again if it changed.
+    fn follow_window(&mut self, settings: &mut Advanced, second: bool) {
+        let (width, height) = (self.window.0.width().max(1) as u32, self.window.0.height().max(1) as u32);
+        if geometry::follow_window(settings, width, height) {
+            self.configure(&geometry::display(settings, false, second));
+        }
     }
     fn resize(&mut self) {
         self.presenter.resize(
@@ -181,6 +200,25 @@ impl Surface {
     }
     fn touch(&self, x: f32, y: f32) -> Option<(u16, u16)> {
         geometry::touch(
+            &self.settings,
+            self.window.0.width().max(1) as u32,
+            self.window.0.height().max(1) as u32,
+            x,
+            y,
+            &self.panels,
+        )
+    }
+    /// what the one-screen layout shows from the next present on (`Advanced::one_screen_shows`).
+    fn show_one_screen(&mut self, shows: Option<zakuro_gpu::ScreenLayout>) {
+        if self.settings.one_screen_shows != shows {
+            self.settings.one_screen_shows = shows;
+            self.presenter.set_layout(geometry::layout(&self.settings));
+            self.last_pictures = None;
+        }
+    }
+    /// whether a touch there is beside the bottom screen floated over the top one.
+    fn beside_floated_bottom(&self, x: f32, y: f32) -> bool {
+        geometry::beside_floated_bottom(
             &self.settings,
             self.window.0.width().max(1) as u32,
             self.window.0.height().max(1) as u32,
@@ -240,14 +278,17 @@ impl Surface {
             Repeats::SkipWhileBehind => self.presenter.behind(),
             Repeats::Skip => true,
         };
-        if skip && cursor.is_none() && all_gpu && self.last_pictures == Some(key) {
+        let mut overlay = Overlay::default();
+        let top_place = shown.iter().find(|(_, s)| matches!(s, zakuro_gpu::Shown::Top | zakuro_gpu::Shown::Both));
+        // battle buttons that have changed are a new picture, whatever the screens show
+        let buttons_changed = top_place.is_some_and(|(top, _)| self.buttons.overlay(*top, self.settings.top_width, self.button_touch, &mut overlay));
+        if skip && cursor.is_none() && !buttons_changed && all_gpu && self.last_pictures == Some(key) {
             REPEATS_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(false);
         }
         let top_pixels = cpu_pixels(&mut self.cpu_images[0], &top, top_gpu.is_some());
         let bottom_pixels = cpu_pixels(&mut self.cpu_images[1], &bottom, bottom_gpu.is_some());
         let right_pixels = cpu_pixels(&mut self.cpu_images[2], right, right_gpu.is_some());
-        let mut overlay = Overlay::default();
         if let Some(cursor) = cursor {
             self.cursor(cursor, &mut overlay);
         }
@@ -379,6 +420,16 @@ impl Input {
         let mut menu = false;
         while events.next(|event| {
             if paused {
+                // the menu takes the events, but a key or trigger let go meanwhile is seen let go (`Input::cleared`)
+                match event {
+                    InputEvent::KeyEvent(key) if key.action() == KeyAction::Up => {
+                        self.key_up(u32::from(key.key_code()) as i32)
+                    }
+                    InputEvent::MotionEvent(motion) if is_joystick(motion) && motion.pointer_count() > 0 => {
+                        self.joystick_while_paused(joystick_buttons(&motion.pointer_at_index(0)))
+                    }
+                    _ => {}
+                }
                 return InputStatus::Unhandled;
             }
             match event {
@@ -394,19 +445,14 @@ impl Input {
                         return InputStatus::Unhandled;
                     }
                     match key.action() {
-                        KeyAction::Down => {
-                            self.keys.insert(code);
-                            self.latched.insert(code);
-                        }
-                        KeyAction::Up => {
-                            self.keys.remove(&code);
-                        }
+                        KeyAction::Down => self.key_down(settings, code, key.repeat_count()),
+                        KeyAction::Up => self.key_up(code),
                         _ => return InputStatus::Unhandled,
                     }
                 }
                 InputEvent::MotionEvent(motion) => {
                     let source: u32 = motion.source().into();
-                    if source & u32::from(Source::Joystick) == u32::from(Source::Joystick) {
+                    if is_joystick(motion) {
                         if motion.pointer_count() == 0 {
                             return InputStatus::Unhandled;
                         }
@@ -415,26 +461,7 @@ impl Input {
                         self.state.circle_y = -p.axis_value(Axis::Y);
                         self.state.c_stick_x = p.axis_value(Axis::Z);
                         self.state.c_stick_y = -p.axis_value(Axis::Rz);
-                        self.axes.clear();
-                        for (pressed, bit) in [
-                            (p.axis_value(Axis::HatX) < -0.5, 21),
-                            (p.axis_value(Axis::HatX) > 0.5, 22),
-                            (p.axis_value(Axis::HatY) < -0.5, 19),
-                            (p.axis_value(Axis::HatY) > 0.5, 20),
-                            (
-                                p.axis_value(Axis::Ltrigger).max(p.axis_value(Axis::Brake)) > 0.5,
-                                104,
-                            ),
-                            (
-                                p.axis_value(Axis::Rtrigger).max(p.axis_value(Axis::Gas)) > 0.5,
-                                105,
-                            ),
-                        ] {
-                            if pressed {
-                                self.axes.insert(bit);
-                                self.latched.insert(bit);
-                            }
-                        }
+                        self.joystick(joystick_buttons(&p));
                     } else if source & u32::from(Source::Touchscreen)
                         == u32::from(Source::Touchscreen)
                     {
@@ -456,6 +483,10 @@ impl Input {
                                 }
                             }
                             MotionAction::Down | MotionAction::PointerDown | MotionAction::Move => {
+                                if motion.action() == MotionAction::Down {
+                                    let p = motion.pointer_at_index(0);
+                                    self.sent_bottom_away |= surface.is_some_and(|s| s.beside_floated_bottom(p.x(), p.y()));
+                                }
                                 for p in motion.pointers() {
                                     let position = surface.and_then(|s| s.touch(p.x(), p.y()));
                                     if self.finger == Some(p.pointer_id())
@@ -484,6 +515,23 @@ impl Input {
     }
 }
 
+/// Whether a motion event comes from a game controller's sticks, d-pad or triggers.
+fn is_joystick(motion: &MotionEvent<'_>) -> bool {
+    u32::from(motion.source()) & u32::from(Source::Joystick) == u32::from(Source::Joystick)
+}
+
+/// A joystick event's d-pad directions and triggers, each held or not, with the key code it counts as.
+fn joystick_buttons(p: &Pointer<'_>) -> [(bool, i32); 6] {
+    [
+        (p.axis_value(Axis::HatX) < -0.5, 21),
+        (p.axis_value(Axis::HatX) > 0.5, 22),
+        (p.axis_value(Axis::HatY) < -0.5, 19),
+        (p.axis_value(Axis::HatY) > 0.5, 20),
+        (p.axis_value(Axis::Ltrigger).max(p.axis_value(Axis::Brake)) > 0.5, 104),
+        (p.axis_value(Axis::Rtrigger).max(p.axis_value(Axis::Gas)) > 0.5, 105),
+    ]
+}
+
 /// the longest the first frame waits for shader warm-up.
 const WARM_HOLD_CAP: Duration = Duration::from_secs(30);
 
@@ -493,43 +541,32 @@ fn pictures_shown() -> u64 {
     (zakuro_core::DISTINCT_PICTURES.load(Relaxed) + framegen::GENERATED_SHOWN.load(Relaxed)).saturating_sub(framegen::REAL_DROPPED.load(Relaxed))
 }
 
-pub fn run(app: &AndroidApp) -> Result<(), String> {
+/// How `run` ended without an error.
+pub enum Ended {
+    /// Android destroyed the activity.
+    Destroyed,
+    /// The runtime stopped on its own (Quit, or the game ended itself); the activity is still there.
+    Stopped,
+}
+
+pub fn run(app: &AndroidApp) -> Result<Ended, String> {
     // Rayon defaults to one worker per core (8 on Snapdragon 8 Gen 2); idle workers spin in the
     // kernel on the cores the emulation thread needs. Three cover the big cores beside it.
     if std::env::var_os("RAYON_NUM_THREADS").is_none() {
         std::env::set_var("RAYON_NUM_THREADS", "3");
     }
-    // Android has no XDG_CACHE_HOME or HOME, so the GPU pipeline cache would never persist.
-    if std::env::var_os("XDG_CACHE_HOME").is_none() {
-        if let Some(files) = app.internal_data_path() {
-            let cache = files.join("cache");
-            if std::fs::create_dir_all(&cache).is_ok() {
-                std::env::set_var("XDG_CACHE_HOME", &cache);
-            }
-        }
+    // the shader precompile (precompile.rs) gives its pipelines the same cache folder, settings and driver
+    if let Some(files) = app.internal_data_path() {
+        crate::precompile::set_cache_home(&files);
     }
     let launch = platform::launch(app)?;
     let _session = bridge::Session::start(app);
     let mut settings = launch.advanced.clone();
-    // The stock Qualcomm driver throws a C++ exception from pipeline creation for
-    // translated vertex shaders, which Rust cannot unwind: the process aborts.
-    // shortcut: "no custom driver" stands for "stock Qualcomm"; check the device name if other SoCs matter.
-    if settings.safe_gpu_shaders && !settings.custom_driver && settings.shader_mode == crate::settings::ShaderMode::Gpu {
-        log::warn!("GPU vertex shaders on the system driver: using Auto (safe_gpu_shaders)");
-        platform::message(app, "GPU vertex shaders crash the system driver, using Auto. Turn off the guard in Performance settings to test.");
-        settings.shader_mode = crate::settings::ShaderMode::Auto;
+    for change in crate::precompile::as_run(&mut settings, app.internal_data_path().as_deref()) {
+        log::warn!("{change}");
+        platform::message(app, change);
     }
-    // The game runs as if the switch were off, on the renderer's side too.
-    if settings.frame_generation && !app.internal_data_path().is_some_and(|files| framegen::shaders_ready(&files.join("lsfg"))) {
-        log::warn!("frame generation is on with no imported shaders: off for this run");
-        platform::message(app, "Frame generation is off for this game: no Lossless.dll has been imported. Import yours in Performance settings.");
-        settings.frame_generation = false;
-    }
-    // Read by Mesa when the custom driver creates its device, which happens below.
-    if settings.custom_driver && settings.turnip_sysmem {
-        std::env::set_var("TU_DEBUG", "sysmem");
-        log::info!("custom driver: TU_DEBUG=sysmem");
-    }
+    crate::precompile::set_driver_environment(&settings);
     zakuro_gpu::backend::set_renderer_options(settings.renderer_options());
     // Declared before surfaces/core so custom libraries outlive every Vulkan object.
     let driver = crate::driver::Driver::load(launch.driver.as_ref())?;
@@ -561,17 +598,23 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     // The main presenter while Android has taken its window away (app switch).
     let mut parked: Option<Surface> = None;
     let mut system: Option<System> = None;
+    // a Gen 6 or Gen 7 Pokemon game, whose memory the one-screen layout follows, and what it
+    // shows of it
+    let mut pokemon: Option<&'static oras_mods::one_screen::Game> = None;
+    let mut director = oras_mods::one_screen::Director::default();
     let mut hold: Option<Instant> = None;
     let (mut pace_since, mut pace_frames, mut panel_outruns_60) = (Instant::now(), 0u32, false);
     let mut audio: Option<Audio> = None;
     let mut sensors = Sensors::new();
     let mut input = Input::default();
-    let (mut resumed, mut focused, mut destroy) = (false, false, false);
+    let (mut resumed, mut focused, mut destroy, mut destroyed) = (false, false, false, false);
     let mut rotation = platform::rotation(app).unwrap_or(0);
     let mut failure = None;
     let frame_time = Duration::from_secs_f64(zakuro_core::CYCLES_PER_FRAME as f64 / 268_111_856.0);
     let mut emulation_interval = settings.emulation_interval(frame_time);
     let mut effective_speed = settings.speed_limit;
+    let mut fast_forward = crate::input::FastForward::default();
+    let mut fast_forward_level = 1;
     let mut display_paced = effective_speed == 100 && settings.frame_cap == 60;
     let present_interval = settings.presentation_interval();
     let mut next_present = Instant::now();
@@ -583,6 +626,19 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut stats_cycles = 0u64;
     let mut next_frame = Instant::now();
     let mut retry_audio = Instant::now();
+    // Low latency until a stream fails to open or start: on some devices (a Retroid Pocket Duo after hours up)
+    // the low-latency (MMAP) path breaks, and each start then blocks the game loop for about 3 s before failing.
+    let mut audio_performance = AudioPerformanceMode::LowLatency;
+    // input replay and recording for tests (the same files on every device): <external files>/replay/play.replay is
+    // played from the boot with the clock it was made at, then renamed played.replay so the next launch is normal; a
+    // <external files>/replay/record file records this run to recorded.replay instead
+    let replay_dir = app.external_data_path().map(|files| files.join("replay"));
+    if let Some(dir) = &replay_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut replay: Option<zakuro_core::replay::Replay> = None;
+    let mut recorder: Option<zakuro_core::replay::Recorder> = None;
+    let mut replay_frame = 0u64;
     let mut benchmark_start = Instant::now();
     let mut benchmark_frames = 0u32;
     let mut benchmark_cycles = 0u64;
@@ -590,6 +646,19 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut core_time = Duration::ZERO;
     // Averages hide hitches: track the worst frame and frames over budget.
     let (mut worst_core, mut worst_frame, mut slow_frames) = (Duration::ZERO, Duration::ZERO, 0u32);
+    // each frame's core and whole-frame ms in the benchmark window, for its percentiles
+    let (mut core_samples, mut frame_samples) = (Vec::<f32>::with_capacity(300), Vec::<f32>::with_capacity(300));
+    // the frame's parts (zakuro_gpu::FRAME_PARTS) summed over the benchmark window
+    let mut part_ns = [0u64; 7];
+    // when frame interpolation rests (debug.zakuro.twin_rest, twin_budget and twin_late, see pacing::TwinRest)
+    let property = |name: &std::ffi::CStr, default: u32| platform::system_property(name).and_then(|text| text.parse::<u32>().ok()).unwrap_or(default);
+    // pictures left undrawn while fast forward outruns the GPU; debug.zakuro.ff_frameskip=0 draws them all, to compare
+    let fast_forward_skips = property(c"debug.zakuro.ff_frameskip", 1) != 0;
+    let mut fast_forward_skip = crate::pacing::FastForwardSkip::default();
+    let mut fast_forward_skipped = 0;
+    let mut twin_pacing = TwinRest::new(frame_time, property(c"debug.zakuro.twin_rest", 4), property(c"debug.zakuro.twin_budget", 95), property(c"debug.zakuro.twin_late", 110));
+    // the last loop's time from emulation to the end of presenting
+    let mut last_frame = Duration::ZERO;
     let mut present_time = Duration::ZERO;
     let mut last_hitch_log: Option<Instant> = None;
     // The HUD's second: emulation work, worst whole frame, frames over 20 ms (vsync frames are ~16.7 ms).
@@ -665,6 +734,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                             Err(e) => failure = Some(e),
                         }
                     }
+                    if let Some(s) = &mut surface {
+                        s.follow_window(&mut settings, second.is_some());
+                    }
                 }
                 MainEvent::TerminateWindow { .. } => {
                     // Keep the presenter's device while a game runs; only the surface goes with the window.
@@ -673,11 +745,12 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         parked = Some(s);
                     }
                     audio = None;
-                    input = Input::default();
+                    input = input.cleared(&settings);
                     bridge::clear_input();
                 }
                 MainEvent::WindowResized { .. } | MainEvent::ContentRectChanged { .. } => {
                     if let Some(s) = &mut surface {
+                        s.follow_window(&mut settings, second.is_some());
                         s.resize();
                     }
                     input.state.touch = None;
@@ -686,6 +759,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 MainEvent::ConfigChanged { .. } => {
                     rotation = platform::rotation(app).unwrap_or(rotation);
                     if let Some(s) = &mut surface {
+                        s.follow_window(&mut settings, second.is_some());
                         s.resize();
                     }
                 }
@@ -700,17 +774,18 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 MainEvent::LostFocus => {
                     focused = false;
                     audio = None;
-                    input = Input::default();
+                    input = input.cleared(&settings);
                     bridge::clear_input();
                 }
                 MainEvent::Pause | MainEvent::Stop => {
                     resumed = false;
                     audio = None;
-                    input = Input::default();
+                    input = input.cleared(&settings);
                     bridge::clear_input();
                 }
                 MainEvent::Destroy => {
                     destroy = true;
+                    destroyed = true;
                     surface = None;
                     parked = None;
                     audio = None;
@@ -732,6 +807,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             }
             if !(resumed && focused && !paused && surface.is_some()) {
                 benchmark_frames = 0;
+                (core_samples.clear(), frame_samples.clear());
                 benchmark_cycles = 0;
                 benchmark_presented = 0;
                 stats_cycles = 0;
@@ -756,7 +832,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 Command::Pause => {
                     paused = true;
                     audio = None;
-                    input = Input::default();
+                    input = input.cleared(&settings);
                     bridge::clear_input();
                 }
                 Command::Resume => {
@@ -774,7 +850,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         s.cpu_images = [None, None, None];
                     }
                     audio = None;
-                    input = Input::default();
+                    input = input.cleared(&settings);
                     bridge::clear_input();
                     next_frame = Instant::now();
                     platform::message(app, "Restarting game");
@@ -797,6 +873,24 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     input.finger = None;
                     bridge::clear_input();
                 }
+                Command::Layout { layout, portrait } => {
+                    // as Swap: the window's screens are placed again, and a touch held across the change is dropped
+                    match &mut settings.phone_layouts {
+                        Some(layouts) => layouts[usize::from(portrait)] = layout,
+                        None => settings.layout = layout,
+                    }
+                    if let Some(s) = &mut surface {
+                        geometry::follow_window(&mut settings, s.window.0.width().max(1) as u32, s.window.0.height().max(1) as u32);
+                        s.configure(&geometry::display(&settings, false, second.is_some()));
+                    }
+                    input.state.touch = None;
+                    input.finger = None;
+                    bridge::clear_input();
+                }
+                Command::FastForward { max, mode } => {
+                    settings.fast_forward_max = max;
+                    settings.fast_forward_mode = mode;
+                }
                 Command::Recall(turn) => {
                     if let Some(system) = &mut system {
                         match recall.recall(system, turn) {
@@ -804,17 +898,15 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                             Err(error) => platform::message(app, &error),
                         }
                         audio = None;
-                        input = Input::default();
+                        input = input.cleared(&settings);
                         bridge::clear_input();
                         next_frame = Instant::now();
                     }
                 }
                 Command::Save(slot) | Command::Load(slot) | Command::LoadAnyway(slot) => {
                     let loading = !matches!(command, Command::Save(_));
-                    if loading {
-                        recall.reset();
-                    }
                     if let Some(system) = &mut system {
+                        let states_loaded = system.states_loaded;
                         let id = system
                             .title
                             .as_ref()
@@ -833,14 +925,25 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         } else {
                             system
                                 .save_state()
-                                .and_then(|bytes| crate::storage::save(&path, &bytes))
+                                .and_then(|bytes| crate::storage::save_state(&path, &bytes, slot == 0))
                                 .map_err(zakuro_core::state::LoadError::Refused)
                         };
+                        // the history is of another time line only once a state replaced the console:
+                        // an empty slot or a declined load keeps it
+                        if system.states_loaded != states_loaded {
+                            recall.reset();
+                        }
                         match result {
-                            Ok(()) => platform::message(
-                                app,
-                                &format!("{} slot {slot}", if loading { "Loaded" } else { "Saved" }),
-                            ),
+                            Ok(()) => {
+                                let done = if loading { "Loaded" } else { "Saved" };
+                                platform::message(
+                                    app,
+                                    &match slot {
+                                        0 => format!("Quick {}", done.to_lowercase()),
+                                        _ => format!("{done} slot {slot}"),
+                                    },
+                                )
+                            }
                             // the player decides: Game asks, and sends LoadAnyway(slot) on yes
                             Err(zakuro_core::state::LoadError::FilesChanged(why)) => {
                                 platform::ask_load_anyway(app, slot, &why)
@@ -850,7 +953,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                             }
                         }
                         audio = None;
-                        input = Input::default();
+                        input = input.cleared(&settings);
                         bridge::clear_input();
                         next_frame = Instant::now();
                     } else {
@@ -974,7 +1077,35 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 return Err("The selected custom driver cannot supply the Vulkan device required by this renderer. Choose Software 3D rendering or System driver.".into());
             }
             s.shared = device.is_some() && !settings.gpu_readback;
+            let mut clock = None;
+            if let Some(dir) = &replay_dir {
+                let play = dir.join("play.replay");
+                if play.is_file() {
+                    match zakuro_core::replay::Replay::open(&play) {
+                        Ok(opened) => {
+                            log::info!("replay: playing back {}", play.display());
+                            clock = Some(opened.clock());
+                            replay = Some(opened);
+                        }
+                        Err(error) => log::warn!("replay: could not read {}, {error}", play.display()),
+                    }
+                    let _ = std::fs::rename(&play, dir.join("played.replay"));
+                } else if dir.join("record").exists() {
+                    let start = zakuro_core::memory::config::host_clock();
+                    match zakuro_core::replay::Recorder::create(&dir.join("recorded.replay"), start) {
+                        Ok(created) => {
+                            log::info!("replay: recording to {}", dir.join("recorded.replay").display());
+                            clock = Some(start);
+                            recorder = Some(created);
+                        }
+                        Err(error) => log::warn!("replay: could not record, {error}"),
+                    }
+                    let _ = std::fs::remove_file(dir.join("record"));
+                }
+            }
+            replay_frame = 0;
             let config = Config {
+                clock,
                 recompiled: settings.aot.then(|| launch.code.clone()),
                 require_recompiled: settings.aot,
                 new3ds: settings.new_3ds,
@@ -987,9 +1118,12 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 // DLC CIAs ExaltDS's setup put beside the game: launch.game is <version>/game/game.3ds, the DLC
                 // is in <version>/dlc
                 dlc: launch.game.parent().and_then(std::path::Path::parent).map(|version| dlc_files(&version.join("dlc"))).unwrap_or_default(),
+                // the update ExaltSetup installed, which the game's code was built from (ExaltSetup.installedUpdate)
+                update: Some(launch.data.join(INSTALLED_UPDATE)).filter(|path| path.is_file()),
                 hardware_renderer: settings.hardware_renderer,
                 texture_packs: launch.texture_packs,
                 resolution: launch.resolution,
+                half_res_bottom: settings.half_res_bottom,
                 device,
                 ..Config::default()
             };
@@ -1001,6 +1135,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 loaded.config.region = settings.region as u8;
             }
             BONUS_BOX.store(settings.bonus_box, std::sync::atomic::Ordering::Release);
+            // read by the Gen 7 Start-to-skip override each time Start is pressed in a cutscene; only "1" turns it on
+            std::env::set_var("GEN7_START_SKIP", if settings.skip_cutscenes { "1" } else { "0" });
             // The loader selected only enhancements matching this title/build.
             for cheat in loaded.cheats.iter_mut().filter(|cheat| cheat.builtin) {
                 cheat.enabled = settings.enhancements.contains(&cheat.name);
@@ -1051,6 +1187,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             if !loaded.gpu.shows_directly() {
                 log::warn!("Vulkan renderer is not sharing the presentation device");
             }
+            pokemon = loaded
+                .title
+                .as_ref()
+                .and_then(|title| oras_mods::one_screen::game(title.program_id(), title.update().map(|update| update.title.exheader.remaster_version)));
             system = Some(loaded);
             next_frame = Instant::now();
             hold = settings.warm_before_start.then(Instant::now);
@@ -1088,14 +1228,31 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             None
         };
         let system = system.as_mut().unwrap();
+        // not while fast forward runs: the pictures in between are made from draws that frameskip may leave out
         let interpolate = settings.interpolate_on_main(second.is_some())
             && s.shared
-            && system.gpu.shows_directly();
+            && system.gpu.shows_directly()
+            && fast_forward_level == 1;
         if system.gpu.interpolates() != interpolate {
             system.set_interpolation(interpolate);
         }
         let virtual_input = bridge::input();
-        let speed = if input.fast_forward(&settings, &virtual_input) { settings.fast_forward_speed } else { settings.speed_limit };
+        let level = fast_forward.step(settings.fast_forward_mode, settings.fast_forward_max, input.fast_forward(&settings, &virtual_input));
+        if level != fast_forward_level {
+            fast_forward_level = level;
+            platform::fast_forward(app, level);
+        }
+        if input.pressed(&settings, &virtual_input, Binding::TouchScreen) {
+            bridge::request(Command::Swap);
+        }
+        // Game saves and loads the quick state itself: it takes the state's picture and asks before a load
+        if input.pressed(&settings, &virtual_input, Binding::QuickSave) {
+            platform::quick_save(app);
+        }
+        if input.pressed(&settings, &virtual_input, Binding::QuickLoad) {
+            platform::quick_load(app);
+        }
+        let speed = settings.speed_at(level);
         if speed != effective_speed {
             effective_speed = speed;
             let mut paced = settings.clone();
@@ -1108,10 +1265,22 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             log::info!("Fast-forward speed changed: {}%", speed);
         }
         let mut configured = input.configured(&settings, &virtual_input, motion);
-        if let (Some(external), Some((x, y, width, height))) = (&second, bridge::second_touch()) {
+        let second_touch = bridge::second_touch(settings.latch_short_presses);
+        if let (Some(external), Some((x, y, width, height))) = (&second, second_touch) {
             configured.touch =
-                geometry::touch(&external.settings, width, height, x, y).or(configured.touch);
+                geometry::touch(&external.settings, width, height, x, y, &[]).or(configured.touch);
         }
+        if let Some(playing) = &mut replay {
+            configured = playing.input(replay_frame);
+            if playing.finished() {
+                log::info!("replay: finished at frame {replay_frame}, live input from here");
+                replay = None;
+            }
+        }
+        if let Some(recording) = &mut recorder {
+            recording.record(configured);
+        }
+        replay_frame += 1;
         system.set_input(configured);
         if benchmark_frames == 0 {
             benchmark_start = Instant::now();
@@ -1130,16 +1299,52 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 Err(error) => platform::message(app, &error),
             }
             audio = None;
-            input = Input::default();
+            input = input.cleared(&settings);
             bridge::clear_input();
             next_frame = Instant::now();
         }
+        // the one-screen layout follows a Gen 6 or Gen 7 Pokemon game's scene: the touch screen
+        // floats in while the game puts a menu there, both screens show side by side on a screen
+        // of the game's own, and a Gen 6 battle's buttons are drawn over the top screen (the
+        // touch screen itself shows the page when they can't be, and in a Gen 7 battle)
+        let followed = pokemon.filter(|_| s.settings.layout == Layout::OneScreen);
+        let shows = followed.map(|pokemon| {
+            // a word not mapped yet (the module list before the game makes it) reads as none
+            let reading = pokemon.reading(|at| system.memory.peek32_mapped(at).unwrap_or(0));
+            let file = |path: &str| system.title.as_ref()?.romfs_file(path);
+            let drawn = s.buttons.prepare(pokemon, &reading, |at| system.memory.peek32_mapped(at).unwrap_or(0), file);
+            director.shows(if drawn { reading } else { reading.without_pieces() }, s.settings.swap_screens)
+        });
+        // a finger beside the floated touch screen sends it away: one the game brought until it
+        // asks again, one the player opened for good (as Swap would)
+        if std::mem::take(&mut input.sent_bottom_away) && !(followed.is_some() && director.dismiss()) {
+            bridge::request(Command::Swap);
+        }
+        s.show_one_screen(shows.map(|shows| shows.layout));
+        s.buttons.show(shows.is_some_and(|shows| shows.page.is_some()));
+        s.panels = s.buttons.panels(s.settings.top_width);
+        s.button_touch = configured.touch;
         let cycles = system.cpu.cycles.saturating_sub(cycles_before);
         stats_cycles += cycles;
         benchmark_cycles += cycles;
         let work = core_start.elapsed();
         let usage = ThreadUsage::now().since(usage_before);
         core_time += work;
+        core_samples.push(work.as_secs_f32() * 1000.0);
+        if system.gpu.interpolates() {
+            system.twins_allowed = twin_pacing.refresh(work, last_frame);
+        }
+        if fast_forward_skips {
+            let skip = fast_forward_skip.refresh(fast_forward_level, work, emulation_interval);
+            if skip != fast_forward_skipped {
+                fast_forward_skipped = skip;
+                system.gpu.set_frame_skip(skip);
+                log::info!("Fast-forward frameskip: {skip} undrawn per picture drawn");
+            }
+        }
+        for (sum, part) in part_ns.iter_mut().zip(&zakuro_gpu::FRAME_NS) {
+            *sum += part.load(std::sync::atomic::Ordering::Relaxed);
+        }
         // Emulation work only: under FIFO the present below includes the vsync wait,
         // which would read as a full 16.7 ms frame and over-boost the clocks.
         platform::report_frame(app, work.as_nanos() as i64);
@@ -1162,10 +1367,19 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             audio = None;
         }
         if audio.is_none() && Instant::now() >= retry_audio {
-            audio = Audio::open(settings.audio_queue_managed, settings.low_latency_audio)
-                .inspect_err(|e| log::warn!("AAudio: {e}"))
-                .ok();
             retry_audio = Instant::now() + Duration::from_secs(2);
+            audio = match Audio::open(settings.audio_queue_managed, settings.low_latency_audio, audio_performance) {
+                Ok(audio) => Some(audio),
+                Err(e) => {
+                    log::warn!("AAudio ({audio_performance:?}): {e}");
+                    if audio_performance == AudioPerformanceMode::LowLatency {
+                        log::warn!("AAudio: low-latency output failed, using normal latency for the rest of this run");
+                        audio_performance = AudioPerformanceMode::None;
+                        retry_audio = Instant::now();
+                    }
+                    None
+                }
+            };
         }
         if let Some(audio) = &audio {
             audio.push(&sound, if settings.mute { 0.0 } else { settings.volume });
@@ -1250,9 +1464,11 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         let present = present_start.elapsed();
         present_time += present;
         let frame = core_start.elapsed();
+        last_frame = frame;
         (hud_work, hud_worst, hud_frames) = (hud_work + work, hud_worst.max(frame), hud_frames + 1);
         hud_slow += u32::from(frame > Duration::from_millis(20));
         worst_frame = worst_frame.max(frame);
+        frame_samples.push(frame.as_secs_f32() * 1000.0);
         slow_frames += u32::from(frame > Duration::from_micros(16_000));
         if frame > Duration::from_millis(25)
             && last_hitch_log.is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
@@ -1290,10 +1506,17 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             let distinct = pictures_shown();
             let distinct_fps = distinct.wrapping_sub(hud_distinct) as f64 / elapsed.as_secs_f64();
             hud_distinct = distinct;
+            let now = compiles();
+            let new = now.0.wrapping_sub(hud_compiles.0) + now.1.wrapping_sub(hud_compiles.1);
+            hud_compiles = now;
+            // the HUD's numbers each second, to the flight log only (logcat writes stall frames)
+            crate::flight::record(&format!(
+                "perf fps={:.1} speed={:.0} game_fps={:.0} distinct_fps={:.0} shown_fps={:.1} emu_ms={:.1} worst_ms={:.1} slow={} compiles={} ff={}{}",
+                fps, speed, game_fps, distinct_fps, f64::from(stats_frames) / elapsed.as_secs_f64(),
+                hud_work.as_secs_f64() * 1000.0 / f64::from(hud_frames.max(1)), hud_worst.as_secs_f64() * 1000.0, hud_slow, new,
+                fast_forward_level, if paused { " paused" } else { "" }
+            ));
             if settings.show_fps {
-                let now = compiles();
-                let new = now.0.wrapping_sub(hud_compiles.0) + now.1.wrapping_sub(hud_compiles.1);
-                hud_compiles = now;
                 platform::stats(
                     app,
                     &format!(
@@ -1322,6 +1545,13 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             );
             let bench_game_fps = game_now.wrapping_sub(bench_game) as f64 / elapsed;
             let bench_distinct_fps = distinct_now.wrapping_sub(bench_distinct) as f64 / elapsed;
+            let (core_p, frame_p) = (percentiles(&mut core_samples), percentiles(&mut frame_samples));
+            (core_samples.clear(), frame_samples.clear());
+            let parts = zakuro_gpu::FRAME_PARTS.iter().zip(&part_ns).map(|(name, ns)| format!("{name}={:.2}", *ns as f64 / 1e6 / 300.0)).collect::<Vec<_>>().join(" ");
+            part_ns = [0; 7];
+            let twins = zakuro_gpu::take_twin_stats();
+            let why = zakuro_gpu::take_twin_reasons();
+            let (twins_rested, twins_late, twin_rest_len) = twin_pacing.take_counts();
             let counts = system.interpolation_counts();
             let fg = framegen::take_stats();
             // development A/B switch, see zakuro_gpu::EXPERIMENT
@@ -1341,7 +1571,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             log::info!("present timing presents={} repeats_skipped={} fence_ms={:.3} acquire_ms={:.3} submit_ms={:.3} queue_present_ms={:.3} switches={}",
                 presents, REPEATS_SKIPPED.swap(0, std::sync::atomic::Ordering::Relaxed),
                 present_parts[0], present_parts[1], present_parts[2], present_parts[3], present_switches);
-            log::info!("benchmark frames=300 fps={:.2} speed_percent={:.1} presented_fps={:.2} speed_limit={} core_ms={:.3} present_ms={:.3} worst_core_ms={:.1} worst_frame_ms={:.1} slow={} vsync={} cpu_top={} cpu_bottom={} resolution={} textures={} shared={} gpu_waits={:.2} gpu_wait_ms={:.3} readbacks={:.2} readback_ms={:.3} wb[sync={} fill={} rows={} read={} flush={} pic={} room={}] audio_queue_ms={:.0} audio_underruns={} short_presses={} game_fps={:.2} distinct_fps={:.2} between={} rough={} off_beat={} fg_gpu_ms={:.2} fg_cpu_ms={:.2} fg_passes={}",
+            log::info!("benchmark frames=300 fps={:.2} speed_percent={:.1} presented_fps={:.2} speed_limit={} core_ms={:.3} present_ms={:.3} worst_core_ms={:.1} worst_frame_ms={:.1} slow={} vsync={} cpu_top={} cpu_bottom={} resolution={} textures={} shared={} gpu_waits={:.2} gpu_wait_ms={:.3} readbacks={:.2} readback_ms={:.3} wb[sync={} fill={} rows={} read={} flush={} pic={} room={}] audio_queue_ms={:.0} audio_underruns={} short_presses={} game_fps={:.2} distinct_fps={:.2} between={} rough={} off_beat={} fg_gpu_ms={:.2} fg_cpu_ms={:.2} fg_passes={} core_p50={:.2} core_p95={:.2} core_p99={:.2} frame_p50={:.2} frame_p95={:.2} frame_p99={:.2} parts_ms[{}] twins_blended={} twins_shaded={} twin_why[held={} no_before={} no_now={} mismatch={}] twins_rested={} twins_late={} twin_rest_len={} twin_mis{:?}",
                 fps, speed,
                 f64::from(benchmark_presented) / elapsed, effective_speed,
                 core_time.as_secs_f64() * 1000.0 / 300.0,
@@ -1349,7 +1579,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 slow_frames, vsync, CPU_SCREENS[0].swap(0, std::sync::atomic::Ordering::Relaxed), CPU_SCREENS[1].swap(0, std::sync::atomic::Ordering::Relaxed), launch.resolution, launch.texture_packs, s.shared,
                 waits.0 as f64 / 300.0, waits.1.as_secs_f64() * 1000.0 / 300.0, waits.2 as f64 / 300.0, waits.3.as_secs_f64() * 1000.0 / 300.0,
                 ms(0), ms(1), ms(2), ms(3), ms(4), ms(5), ms(6), audio_ms, underruns, short_presses,
-                bench_game_fps, bench_distinct_fps, counts.0.saturating_sub(bench_counts.0), counts.1.saturating_sub(bench_counts.1), counts.2.saturating_sub(bench_counts.2), fg.0, fg.1, fg.2);
+                bench_game_fps, bench_distinct_fps, counts.0.saturating_sub(bench_counts.0), counts.1.saturating_sub(bench_counts.1), counts.2.saturating_sub(bench_counts.2), fg.0, fg.1, fg.2, core_p[0], core_p[1], core_p[2], frame_p[0], frame_p[1], frame_p[2], parts, twins.0, twins.1, why[0], why[1], why[2], why[3], twins_rested, twins_late, twin_rest_len, zakuro_gpu::take_twin_mismatches());
             (bench_game, bench_distinct, bench_counts) = (game_now, distinct_now, counts);
             (worst_core, worst_frame, slow_frames) = (Duration::ZERO, Duration::ZERO, 0);
             benchmark_frames = 0;
@@ -1385,10 +1615,13 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         let step = if !vsync { emulation_interval } else { Duration::from_secs_f64(1.0 / if panel_outruns_60 || timed { 60.0 } else { 61.0 }) };
         next_frame = next_deadline(next_frame, Instant::now(), step);
     }
-    Ok(())
+    Ok(if destroyed { Ended::Destroyed } else { Ended::Stopped })
 }
 
 /// the .cia files in a folder, sorted (none when there is no such folder)
+/// Where ExaltSetup puts a game's decrypted update, in the game's data folder (ExaltSetup.INSTALLED_UPDATE).
+const INSTALLED_UPDATE: &str = "update/update.cia";
+
 fn dlc_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
         .map(|entries| entries.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("cia"))).collect())

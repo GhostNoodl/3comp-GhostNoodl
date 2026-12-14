@@ -3,8 +3,10 @@ package io.github.zakuro.android;
 import android.app.ActivityManager;
 import android.app.ApplicationExitInfo;
 import android.content.ContentResolver;
+import android.content.ContentUris;
 import android.content.ContentValues;
 import android.content.Context;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -23,11 +25,12 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.TimeZone;
 
 /**
- * ExaltDS: saves this app's log to Download/exaltds_logs so a bug report can come with it. From the sidebar (Save
- * diagnostic log), and on the launch after the game crashed, hung or was killed: that log is saved at once, with no
- * question asked. Nothing is sent anywhere.
+ * Saves this app's log to Download/3comp_logs so a bug report can come with it. From the sidebar (Save diagnostic log),
+ * and on the launch after the game crashed, hung or was killed: that log is saved at once, with no question asked. The
+ * games' flight logs (FlightLog) are saved to the same folder. Nothing is sent anywhere.
  *
  * The log is logcat (the app writes no log file), which outlives the process, so the previous run's lines are still
  * there on the next launch. Faults come from the exit records Android keeps (API 30). A swipe-away, Quit or restart
@@ -35,14 +38,29 @@ import java.util.Locale;
  * Every saved log lists the app's recent exits, so a kill that is not itself a fault still shows up.
  */
 final class LogExporter {
-    static final String FOLDER = "exaltds_logs";
+    static final String FOLDER = "3comp_logs";
     private static final String SEEN = "fault_asked";
     private static final int TRACE_BYTES = 256 << 10;
     private LogExporter() {}
 
-    /** The sidebar's Save diagnostic log. Blocking (reads logcat); returns where the file went. */
-    static String saveCurrent(Context c) throws Exception {
-        return write(c, "manual", "Saved from the sidebar (Save diagnostic log).", Diagnostics.log());
+    /**
+     * The sidebar's Save diagnostic log: the game's flight log (null when there is none) and logcat. Blocking (reads
+     * logcat); returns where the file went.
+     */
+    static String saveCurrent(Context c, String flight) throws Exception {
+        if (flight == null) return write(c, "manual", "Saved from the sidebar (Save diagnostic log).", LOGCAT_ABOUT, Diagnostics.log());
+        return write(c, "manual", "Saved from the sidebar (Save diagnostic log).", FLIGHT_ABOUT + " Its times are UTC; this device's clock is UTC" + utcOffset()
+                + ". After it comes this app's own log (logcat), in the device's time.",
+                flight + "\n---- logcat ----\n" + Diagnostics.log());
+    }
+
+    /**
+     * Saves a game's flight log (FlightLog) as Download/3comp_logs/<name>. replace: overwrites this app's file of that
+     * name, where there is one, instead of adding one beside it. Blocking; returns where the file went.
+     */
+    static String saveFlight(Context c, String name, String reason, String log, boolean replace) throws Exception {
+        String about = FLIGHT_ABOUT + " Its times are UTC; this device's clock is UTC" + utcOffset() + ".";
+        return publish(c, name, "text/plain", (header(c, reason, about) + Diagnostics.redact(log)).getBytes(StandardCharsets.UTF_8), replace);
     }
 
     /**
@@ -59,7 +77,7 @@ final class LogExporter {
                 android.util.Log.e("Zakuro", "Saving the previous run's log", e);
                 toast(c, "Could not save the log: " + e.getMessage());
             }
-        }, "ExaltDS fault log").start();
+        }, "3comp fault log").start();
     }
 
     /** Saves the log of the run before this one if it ended in a fault not saved yet; returns where it went, else null. */
@@ -71,9 +89,11 @@ final class LogExporter {
         List<ApplicationExitInfo> exits = c.getSystemService(ActivityManager.class).getHistoricalProcessExitReasons(c.getPackageName(), 0, 16);
         long newest = last;
         ApplicationExitInfo fault = null;
+        int ended = GamePicker.endedPid(c);
         for (ApplicationExitInfo e : exits) {
             newest = Math.max(newest, e.getTimestamp());
-            if (fault == null && last >= 0 && e.getTimestamp() > last && faultKind(e) != null) fault = e;
+            // the picker ending the game (to start another or change its files) is not a fault
+            if (fault == null && last >= 0 && e.getTimestamp() > last && faultKind(e) != null && e.getPid() != ended) fault = e;
         }
         // first launch with this feature: older faults have no log left to save, so they only set the baseline
         if (last < 0) newest = Math.max(newest, System.currentTimeMillis());
@@ -89,14 +109,14 @@ final class LogExporter {
         byte[] trace = trace(fault);
         // an ANR's trace is text (every thread's stack); a native crash's is the binary tombstone, saved beside the log
         if (fault.getReason() == ApplicationExitInfo.REASON_ANR) log.append("\n---- ANR traces ----\n").append(new String(trace, StandardCharsets.UTF_8));
-        String path = write(c, prefix, reason, log.toString());
+        String path = write(c, prefix, reason, LOGCAT_ABOUT, log.toString());
         if (fault.getReason() == ApplicationExitInfo.REASON_CRASH_NATIVE && trace.length > 0)
-            publish(c, path.substring(path.lastIndexOf('/') + 1).replace(".txt", ".tombstone.pb"), "application/octet-stream", trace);
+            publish(c, path.substring(path.lastIndexOf('/') + 1).replace(".txt", ".tombstone.pb"), "application/octet-stream", trace, false);
         return path;
     }
 
     /** File prefix for an exit that is a fault, null for one that is not (swipe-away, Quit, update…). */
-    private static String faultKind(ApplicationExitInfo e) {
+    static String faultKind(ApplicationExitInfo e) {
         switch (e.getReason()) {
             case ApplicationExitInfo.REASON_ANR: return "hang";
             case ApplicationExitInfo.REASON_CRASH: case ApplicationExitInfo.REASON_CRASH_NATIVE: return "crash";
@@ -107,7 +127,7 @@ final class LogExporter {
         }
     }
 
-    private static String describe(int reason) {
+    static String describe(int reason) {
         switch (reason) {
             case ApplicationExitInfo.REASON_ANR: return "stopped responding (ANR)";
             case ApplicationExitInfo.REASON_CRASH_NATIVE: return "crashed (native)";
@@ -154,15 +174,25 @@ final class LogExporter {
         new Handler(Looper.getMainLooper()).post(() -> Toast.makeText(c, text, Toast.LENGTH_LONG).show());
     }
 
-    /** Download/exaltds_logs/exaltds_<prefix>_<time>.txt. Returns its path. */
-    private static String write(Context c, String prefix, String reason, String log) throws Exception {
-        String name = "exaltds_" + prefix + "_" + stamp(System.currentTimeMillis(), "yyyy-MM-dd_HHmmss") + ".txt";
-        return publish(c, name, "text/plain", (header(c, reason) + Diagnostics.redact(log)).getBytes(StandardCharsets.UTF_8));
+    private static final String LOGCAT_ABOUT = "The log below is this app's own (logcat).";
+    private static final String FLIGHT_ABOUT = "The log below is the game's flight log: the session's first lines, then its "
+            + "last five minutes (the game's log lines; perf: performance each second; sys: memory and battery every 5 "
+            + "seconds; app: the app's events; the window may begin in the game's previous session).";
+
+    /** Download/3comp_logs/3comp_<prefix>_<time>.txt. Returns its path. */
+    private static String write(Context c, String prefix, String reason, String about, String log) throws Exception {
+        String name = "3comp_" + prefix + "_" + stamp(System.currentTimeMillis(), "yyyy-MM-dd_HHmmss") + ".txt";
+        return publish(c, name, "text/plain", (header(c, reason, about) + Diagnostics.redact(log)).getBytes(StandardCharsets.UTF_8), false);
     }
 
-    /** Puts a file in Download/exaltds_logs through MediaStore: no storage permission. Returns its path. */
-    private static String publish(Context c, String name, String mime, byte[] bytes) throws Exception {
+    /**
+     * Puts a file in Download/3comp_logs through MediaStore: no storage permission. replace: takes the place of this
+     * app's file of that name when there is one (an app sees only its own files there). That one goes only once the new
+     * one is saved, so a save that fails (a full disk) leaves the last log. Returns its path.
+     */
+    private static String publish(Context c, String name, String mime, byte[] bytes, boolean replace) throws Exception {
         ContentResolver cr = c.getContentResolver();
+        Uri existing = replace ? existing(cr, name) : null;
         ContentValues v = new ContentValues();
         v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
         v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
@@ -184,21 +214,60 @@ final class LogExporter {
             try { cr.delete(uri, null, null); } catch (Exception ignored) {}
             throw e;
         }
-        return "Download/" + FOLDER + "/" + name;
+        if (existing == null) return "Download/" + FOLDER + "/" + name;
+        // the new file was given another name beside the old one ("<name> (1)"): the old one goes, the new takes its name
+        cr.delete(existing, null, null);
+        String saved = displayName(cr, uri);
+        if (!name.equals(saved)) {
+            v.clear();
+            v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+            try {
+                if (cr.update(uri, v, null, null) == 1) saved = name;
+                else android.util.Log.w("Zakuro", "Downloads kept the log as " + saved + ", not " + name);
+            } catch (RuntimeException e) {
+                android.util.Log.w("Zakuro", "Downloads kept the log as " + saved + ", not " + name, e);
+            }
+        }
+        return "Download/" + FOLDER + "/" + saved;
     }
 
-    private static String header(Context c, String reason) throws Exception {
+    /** The name Downloads gave a file: one beside a file of the same name gets " (1)" added. */
+    private static String displayName(ContentResolver cr, Uri uri) throws IOException {
+        try (Cursor found = cr.query(uri, new String[]{MediaStore.MediaColumns.DISPLAY_NAME}, null, null, null)) {
+            if (found == null || !found.moveToFirst()) throw new IOException("Downloads has no name for " + uri);
+            return found.getString(0);
+        }
+    }
+
+    /** This app's file named name in Download/3comp_logs, or null when there is none. */
+    private static Uri existing(ContentResolver cr, String name) {
+        String where = MediaStore.MediaColumns.RELATIVE_PATH + "=? AND " + MediaStore.MediaColumns.DISPLAY_NAME + "=?";
+        String[] args = {Environment.DIRECTORY_DOWNLOADS + "/" + FOLDER + "/", name};
+        try (Cursor found = cr.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, new String[]{MediaStore.MediaColumns._ID}, where, args, null)) {
+            if (found == null || !found.moveToFirst()) return null;
+            return ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, found.getLong(0));
+        }
+    }
+
+    /** about: what the log below the header is. */
+    private static String header(Context c, String reason, String about) throws Exception {
         android.content.pm.PackageInfo info = c.getPackageManager().getPackageInfo(c.getPackageName(), 0);
-        return "ExaltDS diagnostic log\n"
+        return Glass.APP_NAME + " diagnostic log\n"
                 + "Reason: " + reason + "\n"
                 + "Saved: " + stamp(System.currentTimeMillis(), "yyyy-MM-dd HH:mm:ss z") + "\n"
                 + "App version: " + info.versionName + " (" + info.getLongVersionCode() + ")\n"
                 + "Device: " + Build.MANUFACTURER + " " + Build.MODEL + "\n"
-                + "SoC: " + (Build.VERSION.SDK_INT >= 31 ? Build.SOC_MANUFACTURER + " " + Build.SOC_MODEL : Build.HARDWARE) + "\n"
+                + "SoC: " + Diagnostics.soc() + "\n"
                 + "Android: " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")\n"
-                + "\nThe log below is this app's own (logcat). Document picker addresses are removed; app file paths and file "
-                + "names remain. Nothing was sent anywhere: attach this file to your bug report.\n\n";
+                + "\n" + about + " Document picker addresses are removed; app file paths and file names remain. Nothing was "
+                + "sent anywhere: attach this file to your bug report.\n\n";
     }
 
-    private static String stamp(long millis, String pattern) { return new SimpleDateFormat(pattern, Locale.ROOT).format(new Date(millis)); }
+    static String stamp(long millis, String pattern) { return new SimpleDateFormat(pattern, Locale.ROOT).format(new Date(millis)); }
+
+    /** This device's offset from UTC now, as +HH:MM or -HH:MM. */
+    private static String utcOffset() {
+        int minutes = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000;
+        return String.format(Locale.ROOT, "%c%02d:%02d", minutes < 0 ? '-' : '+', Math.abs(minutes) / 60, Math.abs(minutes) % 60);
+    }
 }

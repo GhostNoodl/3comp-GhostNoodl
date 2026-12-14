@@ -17,6 +17,7 @@ zakuro-common.workspace = true
 zakuro-core.workspace = true
 zakuro-fs.workspace = true
 zakuro-gpu = { workspace = true, features = ["opengl", "vulkan"] }
+oras-mods = { path = "../oras-mods" }
 log.workspace = true
 env_logger = "0.11"
 winit = { version = "0.30", features = ["serde"] }
@@ -31,7 +32,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.1.6"
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
-recomp3ds = { git = "https://github.com/fearkov/3dsrecomp", rev = "730fbac3b104a904d1a3d2faab8b3c903fad7a09" }
+recomp3ds = { git = "https://github.com/teton-dev/3dsrecomp", rev = "e5d98af23f72bcfe878ea0941ac81a57d32a8d1c" }
 sha2 = "0.10"
 gilrs = { version = "0.11.2", features = ["serde-serialize"] }
 

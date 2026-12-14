@@ -148,7 +148,18 @@ a 60 Hz panel mode and steady CPU clocks. Expect more battery use and heat at
 3×. If a game stutters, report the logcat `benchmark` line (see the
 [benchmark protocol](benchmark.md#reading-the-benchmark-line)).
 
-For fast-forward, choose **Performance → Game speed limit (%) → Unlimited**
+Fast forward is on the triggers: the right trigger steps the game's speed up
+(2×, then 3×) and the left trigger steps it back down; `» 2×` or `» 3×` shows in
+the top right corner while it runs. **Performance → Fast forward: max speed**
+stops it at 2× or 3×, and **Fast forward: trigger → Hold** makes it the max speed
+only while the right trigger is held. The sidebar's **Fast Forward** section
+changes both without a restart, and the on-screen controls have a `»` button
+(it goes round: up to the max, then off). The triggers are no longer ZL and ZR by
+default; bind them back, or move fast forward to other buttons, under
+**Controls → Controller bindings** (a trigger used as the stick-motion gate or
+the cursor's click keeps its 3DS button).
+
+For a speed that stays on, choose **Performance → Game speed limit (%) → Unlimited**
 (or a 2×/3×/4× limit), then save and restart. Normal is 100%; a higher limit is a
 ceiling, not a promise that the device can reach it. Keep **Presentation frame
 cap** at 60 to display up to 60 pictures/s while the game advances faster.

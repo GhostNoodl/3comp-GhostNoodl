@@ -27,10 +27,12 @@ pub enum Screens {
     TopOnly,
     BottomOnly,
     LargeTop,
+    /// the top screen alone, the bottom one over it while the player opens it.
+    OneScreen,
 }
 
 impl Screens {
-    pub const ALL: [Screens; 5] = [Screens::Stacked, Screens::SideBySide, Screens::LargeTop, Screens::TopOnly, Screens::BottomOnly];
+    pub const ALL: [Screens; 6] = [Screens::Stacked, Screens::SideBySide, Screens::LargeTop, Screens::TopOnly, Screens::BottomOnly, Screens::OneScreen];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -39,9 +41,11 @@ impl Screens {
             Screens::TopOnly => "Top screen only",
             Screens::BottomOnly => "Bottom screen only",
             Screens::LargeTop => "Big top screen, small bottom one",
+            Screens::OneScreen => "One screen, bottom on demand",
         }
     }
 
+    /// the arrangement, one screen's with its popup closed.
     pub fn screens(self) -> ScreenLayout {
         match self {
             Screens::Stacked => ScreenLayout::Stacked,
@@ -49,6 +53,7 @@ impl Screens {
             Screens::TopOnly => ScreenLayout::TopOnly,
             Screens::BottomOnly => ScreenLayout::BottomOnly,
             Screens::LargeTop => ScreenLayout::LargeTop,
+            Screens::OneScreen => ScreenLayout::OneScreen { bottom: false },
         }
     }
 
@@ -503,6 +508,7 @@ impl PadButtons {
 pub struct GameSettings {
     pub hardware_rasterizer: Option<bool>,
     pub resolution: Option<u32>,
+    pub half_res_bottom: Option<bool>,
     pub texture_packs: Option<bool>,
     pub frame_interpolation: Option<bool>,
     pub scale: Option<u32>,
@@ -538,6 +544,8 @@ pub struct Settings {
     pub hardware_rasterizer: bool,
     /// how many times the console's resolution the GPU draws the 3D at.
     pub resolution: u32,
+    /// draw the bottom screen at half that, where it is 2x or 4x.
+    pub half_res_bottom: bool,
     /// draw the texture packs put in games' mods folders.
     pub texture_packs: bool,
     /// draw a picture in between each two of a game at 30 frames a second.
@@ -606,6 +614,7 @@ impl Default for Settings {
             renderer: Renderer::Vulkan,
             hardware_rasterizer: true,
             resolution: 3,
+            half_res_bottom: false,
             texture_packs: true,
             frame_interpolation: false,
             recompiled: true,
@@ -656,6 +665,7 @@ impl GameSettings {
     fn over(&self, settings: &mut Settings) {
         settings.hardware_rasterizer = self.hardware_rasterizer.unwrap_or(settings.hardware_rasterizer);
         settings.resolution = self.resolution.unwrap_or(settings.resolution);
+        settings.half_res_bottom = self.half_res_bottom.unwrap_or(settings.half_res_bottom);
         settings.texture_packs = self.texture_packs.unwrap_or(settings.texture_packs);
         settings.frame_interpolation = self.frame_interpolation.unwrap_or(settings.frame_interpolation);
         settings.scale = self.scale.unwrap_or(settings.scale);
@@ -791,11 +801,12 @@ mod tests {
         let mut settings = Settings { resolution: 2, layout: Screens::SideBySide, ..Settings::default() };
         settings.per_game.insert(
             game_key(0x0004_0000_0012_3400),
-            GameSettings { orientation: Some(Orientation::East), resolution: Some(5), recompiled: Some(false), ..GameSettings::default() },
+            GameSettings { orientation: Some(Orientation::East), resolution: Some(5), half_res_bottom: Some(true), recompiled: Some(false), ..GameSettings::default() },
         );
         let game = settings.for_game(Some(0x0004_0000_0012_3400));
         assert_eq!(game.orientation, Orientation::East);
         assert_eq!(game.resolution, 5);
+        assert!(game.half_res_bottom);
         assert!(!game.recompiled);
         assert_eq!(game.layout, Screens::SideBySide);
         for other in [Some(0x0004_0000_0012_3500), None] {

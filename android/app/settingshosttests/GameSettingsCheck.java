@@ -48,10 +48,18 @@ public final class GameSettingsCheck {
         require(original.values.get("shader_execution").equals("compiled") && original.flag("cpu_shader_jit"));
         require(original.flag("aot") && original.flag("motion_enabled"));
         require(original.values.get("speed_limit").equals(100) && original.json().contains("\"speed_limit\":100"));
-        require(original.values.get("fast_forward_speed").equals(150));
+        require(original.values.get("fast_forward_max").equals(3) && original.values.get("fast_forward_mode").equals("toggle"));
+        require(original.json().contains("\"fast_forward_max\":3") && original.json().contains("\"fast_forward_mode\":\"toggle\""));
         GameSettings hotkey=original.copy();
         hotkey.controllerBindings.put("107","fast_forward");
         require(hotkey.json().contains("\"107\":\"fast_forward\""));
+        // Quick save and Quick load are targets the player can bind, and nothing is bound to them until then
+        hotkey.controllerBindings.put("110","quick_save"); hotkey.controllerBindings.put("111","quick_load");
+        require(hotkey.json().contains("\"110\":\"quick_save\"") && hotkey.json().contains("\"111\":\"quick_load\""));
+        require(!original.controllerBindings.containsValue("quick_save") && !original.controllerBindings.containsValue("quick_load"));
+        GameSettings.Setting swapFace = null;
+        for (GameSettings.Setting setting : GameSettings.ALL) if (setting.key.equals("button_mapping")) swapFace = setting;
+        require(swapFace != null && swapFace.group.equals("Button mapping") && swapFace.initial.equals("nintendo"));
         GameSettings.Setting speedLimit = null;
         for (GameSettings.Setting setting : GameSettings.ALL) if (setting.key.equals("speed_limit")) speedLimit = setting;
         require(speedLimit != null && speedLimit.group.equals("Performance") && speedLimit.initial.equals(100));

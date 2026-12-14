@@ -25,6 +25,7 @@ public final class SetupJobCheck {
         File root = Files.createTempDirectory("setup-job-check-").toFile();
         try { workspace(root); } finally { GameImport.remove(root); }
         work();
+        cancelledSetup();
         System.out.println("SetupJob: " + checks + " checks passed");
     }
 
@@ -56,6 +57,51 @@ public final class SetupJobCheck {
 
     static void drain() { for (Runnable r; (r = MAIN.poll()) != null; ) r.run(); }
 
+    static void cancelledSetup() throws Exception {
+        String id = "00040000000A0500";
+        java.util.concurrent.atomic.AtomicBoolean nativeCancelled = new java.util.concurrent.atomic.AtomicBoolean(true);
+        CountDownLatch proceed = new CountDownLatch(1);
+        List<String> result = new ArrayList<>();
+        ExaltHome.Work.Page page = w -> {
+            if (w.done) {
+                result.add(w.made);
+                result.add(w.status);
+            } else {
+                require(!nativeCancelled.get(), "the old cancellation is cleared before Stop is shown");
+                w.stop();
+            }
+        };
+        ExaltHome.Work.start(page, "setup", "Starting setup", MAIN::add, nativeCancelled::set, w -> {
+            if (!proceed.await(5, TimeUnit.SECONDS)) throw new AssertionError("setup did not resume");
+            if (!w.cancelled() || !nativeCancelled.get()) throw new AssertionError("Stop was lost");
+            throw new IOException("Stopped.");
+        });
+        try {
+            require(ExaltHome.Work.start(page, "other", "Starting setup", MAIN::add,
+                    nativeCancelled::set, w -> "unexpected") == null, "a second setup is refused");
+            require(nativeCancelled.get(), "a refused setup does not clear the active job's Stop");
+        } finally {
+            proceed.countDown();
+        }
+        Runnable stopped = MAIN.poll(5, TimeUnit.SECONDS);
+        require(stopped != null, "the stopped setup reports a result");
+        stopped.run();
+        require(result.equals(java.util.Arrays.asList(null, "Failed: Stopped.")), "Stop preserves the setup form: " + result);
+
+        result.clear();
+        ExaltHome.Work.start(w -> { if (w.done) page.show(w); }, "setup", "Starting setup", MAIN::add,
+                nativeCancelled::set, w -> {
+                    if (w.cancelled() || nativeCancelled.get()) throw new AssertionError("new setup inherited Stop");
+                    w.activated(id);
+                    throw new IOException("Mods could not be applied.");
+                });
+        Runnable failed = MAIN.poll(5, TimeUnit.SECONDS);
+        require(failed != null, "the failed setup reports a result");
+        failed.run();
+        require(result.equals(java.util.Arrays.asList(id, "Failed: Mods could not be applied.")),
+                "a failure after activation still reports the installed title: " + result);
+    }
+
     static void work() throws Exception {
         List<String> shownA = new ArrayList<>(), shownB = new ArrayList<>();
         ExaltHome.Work.Page pageA = w -> shownA.add((w.done ? "done:" : "") + w.status);
@@ -65,7 +111,7 @@ public final class SetupJobCheck {
         ExaltHome.Work job = ExaltHome.Work.start(pageA, "A", "Starting…", MAIN::add, w -> {
             w.say("Copying");
             release.await();
-            w.made = "00040000000A0500";
+            w.activated("00040000000A0500");
             finished.countDown();
             return "Set up";
         });

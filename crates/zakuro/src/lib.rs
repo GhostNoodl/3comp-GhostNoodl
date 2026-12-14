@@ -29,7 +29,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use zakuro_common::Screen;
 use zakuro_core::{loader, Config, FrameOutcome, System};
-use zakuro_gpu::{layout, GpuScreen, Overlay, PresentError, RendererKind, ScreenImage};
+use zakuro_gpu::{layout, GpuScreen, Overlay, PresentError, RendererKind, ScreenImage, ScreenLayout};
 
 use gui::Gui;
 use input::Keyboard;
@@ -101,6 +101,12 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         gamepads: gamepad::Gamepads::new(settings.pad.clone()),
         scale: options.scale.unwrap_or(settings.scale).max(1),
         layout: settings.layout,
+        bottom_popup: false,
+        director: Default::default(),
+        battle_buttons: Default::default(),
+        button_touch: None,
+        one_screen: ScreenLayout::OneScreen { bottom: false },
+        panels: Vec::new(),
         orientation: settings.orientation,
         top_shape: settings.top_shape,
         options,
@@ -152,7 +158,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
     if let Some(frames) = app.options.headless {
         app.start();
         if let Some(game) = &mut app.game {
-            run_headless(&mut game.system, frames);
+            run_headless(game, frames);
         }
         return;
     }
@@ -310,17 +316,184 @@ fn paint_test_pattern(config: Config) -> System {
     system
 }
 
-fn run_headless(system: &mut System, frames: u64) {
+/// for automated runs without a window, read from the environment:
+/// ZAKURO_REPLAY (the inputs, as for a windowed run), ZAKURO_STATE_IN (a save
+/// state loaded before the first frame), ZAKURO_STATE_OUT (one written after
+/// the last), ZAKURO_SHOTS (a folder for PNGs of both screens),
+/// ZAKURO_SHOT_EVERY (frames between them, default 0: none but the last),
+/// ZAKURO_SHOT_AT (a comma list of frames to take them at too) and
+/// ZAKURO_DUMP_MEM (guest ranges, <hex address>:<length> separated by commas,
+/// saved raw next to each screenshot as <frame>-<address>.bin).
+struct HeadlessOutputs {
+    shots: Option<PathBuf>,
+    dumps: Vec<(u32, u32)>,
+    every: u64,
+    at: Vec<u64>,
+    state_out: Option<PathBuf>,
+    /// ZAKURO_ONE_SCREEN=1: the one-screen layout followed as in a window (OneScreenRun).
+    one_screen: bool,
+}
+
+impl HeadlessOutputs {
+    fn from_env() -> HeadlessOutputs {
+        let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+        HeadlessOutputs {
+            shots: var("ZAKURO_SHOTS").map(PathBuf::from),
+            dumps: var("ZAKURO_DUMP_MEM").and_then(|v| v.to_str().map(|s| s.split(',').filter_map(guest_range).collect())).unwrap_or_default(),
+            every: var("ZAKURO_SHOT_EVERY").and_then(|v| v.to_str()?.parse().ok()).unwrap_or(0),
+            at: var("ZAKURO_SHOT_AT")
+                .and_then(|v| v.to_str().map(|s| s.split(',').filter_map(|f| f.trim().parse().ok()).collect()))
+                .unwrap_or_default(),
+            state_out: var("ZAKURO_STATE_OUT").map(PathBuf::from),
+            one_screen: var("ZAKURO_ONE_SCREEN").is_some(),
+        }
+    }
+
+    fn wants_shot(&self, frame: u64) -> bool {
+        self.shots.is_some() && ((self.every > 0 && frame % self.every == 0) || self.at.contains(&frame))
+    }
+
+    /// both screens as PNGs, <frame>-top.png and <frame>-bottom.png.
+    fn shoot(&self, system: &mut System, frame: u64, one_screen: Option<&mut OneScreenRun>) {
+        let Some(dir) = &self.shots else { return };
+        if let Err(error) = std::fs::create_dir_all(dir) {
+            eprintln!("zakuro: could not make {}, {error}", dir.display());
+            return;
+        }
+        for (screen, name) in [(Screen::Top, "top"), (Screen::Bottom, "bottom")] {
+            let rgba = system.read_screen(screen);
+            let path = dir.join(format!("{frame:06}-{name}.png"));
+            match image::RgbaImage::from_raw(screen.width(), screen.height(), rgba) {
+                Some(picture) => {
+                    if let Err(error) = picture.save(&path) {
+                        eprintln!("zakuro: could not write {}, {error}", path.display());
+                    }
+                }
+                None => eprintln!("zakuro: the {name} screen came back the wrong size"),
+            }
+        }
+        if let Some(one_screen) = one_screen {
+            let path = dir.join(format!("{frame:06}-one.png"));
+            if let Err(error) = one_screen.shoot(system, &path) {
+                eprintln!("zakuro: could not write {}, {error}", path.display());
+            }
+        }
+        for &(addr, len) in &self.dumps {
+            let mut bytes = vec![0u8; len as usize];
+            system.memory.read_bytes(addr, &mut bytes);
+            let path = dir.join(format!("{frame:06}-{addr:08X}.bin"));
+            if let Err(error) = std::fs::write(&path, bytes) {
+                eprintln!("zakuro: could not write {}, {error}", path.display());
+            }
+        }
+    }
+}
+
+/// the one-screen layout followed in a headless run as a window follows it, the touch screen
+/// never opened by hand: for checking it on saved states and routes without a window.
+#[derive(Default)]
+struct OneScreenRun {
+    director: oras_mods::one_screen::Director,
+    buttons: oras_mods::one_screen::BattleButtons,
+    shows: Option<oras_mods::one_screen::Shows>,
+}
+
+/// how many times the top screen's size a headless one-screen shot is, for the buttons' words.
+const ONE_SCREEN_SHOT_SCALE: u32 = 3;
+
+impl OneScreenRun {
+    /// a frame's worth; what it shows is printed when it changes.
+    fn follow(&mut self, system: &mut System, frame: u64) {
+        let shows = follow_one_screen(system, &mut self.director, &mut self.buttons, false);
+        self.buttons.show(shows.is_some_and(|shows| shows.page.is_some()));
+        if shows != self.shows {
+            println!("one screen at frame {frame}: {shows:?}");
+            self.shows = shows;
+        }
+    }
+
+    /// writes the top screen, larger, with the battle buttons shown over it, to path.
+    fn shoot(&mut self, system: &mut System, path: &Path) -> Result<(), String> {
+        let (width, height) = (Screen::Top.width(), Screen::Top.height());
+        let small = system.read_screen(Screen::Top);
+        let scale = ONE_SCREEN_SHOT_SCALE;
+        let mut large = vec![0u8; (width * height * scale * scale * 4) as usize];
+        for (at, pixel) in large.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (at as u32 % (width * scale) / scale, at as u32 / (width * scale) / scale);
+            let from = ((y * width + x) * 4) as usize;
+            pixel.copy_from_slice(small.get(from..from + 4).ok_or("the top screen came back the wrong size")?);
+        }
+        self.buttons.paint(&mut large, width * scale, height * scale, width as f32);
+        let picture = image::RgbaImage::from_raw(width * scale, height * scale, large).ok_or("a picture of the wrong size")?;
+        picture.save(path).map_err(|error| error.to_string())
+    }
+}
+
+/// what the one-screen layout shows of a game it follows (oras_mods::one_screen), none for
+/// another game: the game's reading, the battle buttons of its page prepared, and the director's
+/// choice. opened says the player has the touch screen open by hand.
+fn follow_one_screen(
+    system: &mut System,
+    director: &mut oras_mods::one_screen::Director,
+    buttons: &mut oras_mods::one_screen::BattleButtons,
+    opened: bool,
+) -> Option<oras_mods::one_screen::Shows> {
+    let title = system.title.as_ref()?;
+    let game = oras_mods::one_screen::game(title.program_id(), title.update().map(|update| update.title.exheader.remaster_version))?;
+    let memory = &mut system.memory;
+    // a word not mapped yet (the module list before the game makes it) reads as none
+    let reading = game.reading(|at| memory.peek32_mapped(at).unwrap_or(0));
+    let drawn = buttons.prepare(game, &reading, |at| memory.peek32_mapped(at).unwrap_or(0), |path| title.romfs_file(path));
+    Some(director.shows(if drawn { reading } else { reading.without_pieces() }, opened))
+}
+
+/// a guest range written <hex address>[:<length>], one byte long without a length.
+fn guest_range(spec: &str) -> Option<(u32, u32)> {
+    let (at, len) = spec.trim().split_once(':').unwrap_or((spec.trim(), "1"));
+    Some((u32::from_str_radix(at.trim_start_matches("0x"), 16).ok()?, len.parse().ok()?))
+}
+
+fn run_headless(game: &mut Running, frames: u64) {
+    let outputs = HeadlessOutputs::from_env();
+    if let Some(file) = std::env::var_os("ZAKURO_STATE_IN").filter(|v| !v.is_empty()).map(PathBuf::from) {
+        match std::fs::read(&file).map_err(|e| e.to_string()).and_then(|bytes| game.system.load_state(&bytes)) {
+            Ok(()) => println!("loaded the state in {}", file.display()),
+            Err(error) => {
+                eprintln!("zakuro: could not load the state in {}, {error}", file.display());
+                std::process::exit(1);
+            }
+        }
+    }
+    let mut one_screen = outputs.one_screen.then(OneScreenRun::default);
     let start = Instant::now();
     let mut outcome = FrameOutcome::Completed;
     let mut ran = 0;
     for _ in 0..frames {
-        outcome = system.run_frame();
+        if let Some(replay) = &mut game.replay {
+            let input = replay.input(game.frame);
+            game.system.set_input(input);
+        }
+        game.frame += 1;
+        outcome = game.system.run_frame();
         ran += 1;
         if outcome != FrameOutcome::Completed {
             break;
         }
+        if let Some(one_screen) = &mut one_screen {
+            one_screen.follow(&mut game.system, ran);
+        }
+        if outputs.wants_shot(ran) {
+            outputs.shoot(&mut game.system, ran, one_screen.as_mut());
+        }
     }
+    outputs.shoot(&mut game.system, ran, one_screen.as_mut());
+    if let Some(file) = &outputs.state_out {
+        match game.system.save_state().and_then(|bytes| std::fs::write(file, bytes).map_err(|e| e.to_string())) {
+            Ok(()) => println!("wrote the state to {}", file.display()),
+            Err(error) => eprintln!("zakuro: could not write the state to {}, {error}", file.display()),
+        }
+    }
+    let system = &mut game.system;
     let elapsed = start.elapsed();
     println!("{outcome:?} after {ran} frames in {elapsed:.2?}");
     println!(
@@ -415,6 +588,19 @@ struct App {
     scale: u32,
     /// how the screens are arranged.
     layout: Screens,
+    /// one screen's bottom popup is open (F10), not saved.
+    bottom_popup: bool,
+    /// what the one-screen layout shows as a Gen 6 or Gen 7 Pokémon game goes from scene to scene, and
+    /// what it shows now (oras_mods::one_screen).
+    director: oras_mods::one_screen::Director,
+    /// a Gen 6 battle's buttons over the top screen, and the spot of the game's touch screen the
+    /// one under the mouse touches.
+    battle_buttons: oras_mods::one_screen::BattleButtons,
+    button_touch: Option<(u16, u16)>,
+    one_screen: ScreenLayout,
+    /// where the battle buttons are over the top screen and the spot of the bottom screen each
+    /// touches (they are drawn through the overlay, not as panels).
+    panels: Vec<zakuro_gpu::Panel>,
     orientation: Orientation,
     /// how wide the top screen shows.
     top_shape: settings::TopShape,
@@ -546,7 +732,8 @@ impl ApplicationHandler for App {
         match backend {
             Ok((window, mut backend)) => {
                 log::info!("presenting with the {} backend", backend.name());
-                backend.set_layout(self.layout.screens());
+                let arrangement = self.arrangement();
+                backend.set_layout(arrangement);
                 backend.set_orientation(self.orientation.screen_orientation());
                 backend.set_top_width(self.active.top_shape.width());
                 backend.set_scaling(self.active.filter.screens(), self.active.integer_scale);
@@ -597,7 +784,12 @@ impl ApplicationHandler for App {
             WindowEvent::MouseInput { state, button, .. } => {
                 if button == MouseButton::Left {
                     self.mouse_down = state == ElementState::Pressed && !self.pointer_taken(consumed);
-                    self.touch();
+                    let touched = self.touch();
+                    // a press beside the bottom screen floated over the top one sends it away:
+                    // one the game brought until it asks again, one the player opened for good
+                    if self.mouse_down && !touched && self.arrangement().floats_bottom() && !self.director.dismiss() {
+                        self.toggle_bottom_popup();
+                    }
                 }
                 if button == MouseButton::Right {
                     let pressed = state == ElementState::Pressed && !self.pointer_taken(consumed);
@@ -649,6 +841,7 @@ impl App {
                 .filter_map(|(id, names)| Some((u64::from_str_radix(id, 16).ok()?, names.clone())))
                 .collect(),
             resolution: settings.resolution,
+            half_res_bottom: settings.half_res_bottom,
             device: self.backend.as_ref().and_then(Backend::shared_device),
             username: self.nickname(),
             console_id: settings.console_id,
@@ -720,6 +913,30 @@ impl App {
             config.dlc = dlc.into_iter().map(|dlc| dlc.path).collect();
             config.dlp_child = dlp_child.map(|child| child.path);
         }
+        // a debugging watch on a guest address: ZAKURO_WATCH=<hex>[:<length>], with --interpreter
+        if let Some(spec) = std::env::var("ZAKURO_WATCH").ok().filter(|spec| !spec.is_empty()) {
+            match guest_range(&spec) {
+                Some((at, len)) => zakuro_core::memory::watch::set(at, len),
+                None => log::warn!("ZAKURO_WATCH={spec} is not <hex address>[:<length>]"),
+            }
+        }
+        // debugging: what the game's update hands its draw through memory, ZAKURO_HANDOFF=<update>,<draw>[,<tick>[,draw]]
+        if let Some(spec) = std::env::var("ZAKURO_HANDOFF").ok().filter(|spec| !spec.is_empty()) {
+            let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
+            let address = |at: usize| parts.get(at).and_then(|a| u32::from_str_radix(a.trim_start_matches("0x"), 16).ok());
+            match (address(0), address(1)) {
+                (Some(update), Some(draw)) => {
+                    zakuro_core::memory::watch::handoff::set(update, draw, parts.get(2).and_then(|t| t.parse().ok()).unwrap_or(20), parts.get(3) == Some(&"draw"))
+                }
+                _ => log::warn!("ZAKURO_HANDOFF={spec} is not <hex update address>,<hex draw address>[,<tick>]"),
+            }
+        }
+        // debugging: log the registers whenever interpreted code reaches these addresses, ZAKURO_TRACE=<hex>,<hex>
+        if let Some(spec) = std::env::var("ZAKURO_TRACE").ok().filter(|spec| !spec.is_empty()) {
+            let at: Vec<u32> = spec.split(',').filter_map(|a| u32::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect();
+            log::info!("trace: {} addresses (interpreted code only)", at.len());
+            zakuro_core::memory::watch::trace(&at);
+        }
         // a recording starts the clock at a known time, for playing it back
         let record = std::env::var_os("ZAKURO_RECORD").map(PathBuf::from);
         let clock = zakuro_core::memory::config::host_clock();
@@ -752,6 +969,13 @@ impl App {
             .unwrap_or_default();
         let mut game = Running::new(system, path.to_owned(), name);
         game.replay = replay;
+        // and starts from a saved state, as a headless run does (ZAKURO_STATE_IN), for checking a
+        // scene in a window without playing up to it
+        if let Some(file) = std::env::var_os("ZAKURO_STATE_IN").filter(|v| !v.is_empty()).map(PathBuf::from) {
+            let bytes = std::fs::read(&file).map_err(|error| format!("could not read {}, {error}", file.display()))?;
+            game.system.load_state(&bytes).map_err(|error| format!("could not load the state in {}, {error}", file.display()))?;
+            log::info!("loaded the state in {}", file.display());
+        }
         if let Some(record) = record {
             match zakuro_core::replay::Recorder::create(&record, clock) {
                 Ok(recorder) => {
@@ -824,6 +1048,39 @@ impl App {
         self.apply_layout();
     }
 
+    /// shows or hides the bottom screen over the top one in the one-screen
+    /// layout; the window keeps its size.
+    fn toggle_bottom_popup(&mut self) {
+        self.bottom_popup = !self.bottom_popup;
+        // a screen of the game's own shows both screens whatever is opened (the director's call)
+        if self.one_screen != ScreenLayout::SideBySide {
+            self.show_one_screen(ScreenLayout::OneScreen { bottom: self.bottom_popup });
+        }
+    }
+
+    /// how the screens are arranged now: the chosen layout, one screen as it shows the game's
+    /// scene.
+    fn arrangement(&self) -> ScreenLayout {
+        match self.layout {
+            Screens::OneScreen => self.one_screen,
+            layout => layout.screens(),
+        }
+    }
+
+    /// what the one-screen layout shows from now on; the window keeps its size.
+    fn show_one_screen(&mut self, shows: ScreenLayout) {
+        if self.one_screen == shows {
+            return;
+        }
+        self.one_screen = shows;
+        let arrangement = self.arrangement();
+        if let Some(backend) = &mut self.backend {
+            backend.set_layout(arrangement);
+        }
+        // a touch held on the popup ends with it
+        self.touch();
+    }
+
     fn key(&mut self, event: KeyEvent, consumed: bool) {
         let pressed = event.state == ElementState::Pressed;
         let PhysicalKey::Code(code) = event.physical_key else { return };
@@ -858,6 +1115,7 @@ impl App {
                     log::info!("{}", if self.paused { "paused" } else { "resumed" });
                 }
                 KeyCode::F9 => self.set_layout(self.active.layout.next()),
+                KeyCode::F10 if self.active.layout == Screens::OneScreen => self.toggle_bottom_popup(),
                 KeyCode::F10 if self.active.layout.other_screen() != self.active.layout => self.set_layout(self.active.layout.other_screen()),
                 KeyCode::F11 => self.toggle_fullscreen(),
                 KeyCode::F5 if self.game.is_some() => self.save_state(),
@@ -900,15 +1158,24 @@ impl App {
         consumed || self.game.is_none() || self.menus.menu_open || self.gui.as_ref().is_some_and(Gui::wants_pointer)
     }
 
-    /// touches the bottom screen while the button is down over it.
-    fn touch(&mut self) {
-        let Some(window) = &self.window else { return };
+    /// touches the bottom screen while the button is down over it; whether it is.
+    fn touch(&mut self) -> bool {
+        let Some(window) = &self.window else { return false };
         let size = window.inner_size();
-        let (_, bottom) = layout(size.width, size.height, self.layout.screens(), self.orientation.screen_orientation(), self.top_shape.width(), self.active.integer_scale);
+        let (top, bottom) = layout(size.width, size.height, self.arrangement(), self.orientation.screen_orientation(), self.top_shape.width(), self.active.integer_scale);
+        // a battle button over the top screen touches the game's button on the bottom one
+        let on_panel = top
+            .filter(|_| self.mouse_down && self.orientation == Orientation::North)
+            .and_then(|top| zakuro_gpu::backend::panel_touch(top, &self.panels, self.cursor.0, self.cursor.1));
+        self.button_touch = on_panel;
+        if on_panel.is_some() {
+            self.keyboard.touch(on_panel);
+            return true;
+        }
         // with the top screen alone there is nothing to touch
         let Some(bottom) = bottom else {
             self.keyboard.touch(None);
-            return;
+            return false;
         };
         let x = self.cursor.0 - bottom.x;
         let y = self.cursor.1 - bottom.y;
@@ -923,6 +1190,7 @@ impl App {
             };
             (((u * 320.0) as u16).min(319), ((v * 240.0) as u16).min(239))
         }));
+        inside
     }
 
     /// tilts the console while the right button is held, toward where the
@@ -1054,8 +1322,9 @@ impl App {
             self.layout = self.active.layout;
             self.orientation = self.active.orientation;
             self.top_shape = self.active.top_shape;
+            let arrangement = self.arrangement();
             if let Some(backend) = &mut self.backend {
-                backend.set_layout(self.layout.screens());
+                backend.set_layout(arrangement);
                 backend.set_orientation(self.orientation.screen_orientation());
             }
             // a full screen or maximized window keeps its size, resizing
@@ -1472,6 +1741,21 @@ impl App {
                 self.menus.toast = Some((notice, Instant::now()));
             }
         }
+        // the one-screen layout follows a Gen 6 or Gen 7 Pokémon game's scene: the touch screen
+        // floats in while the game puts a menu there, both screens show side by side on a screen
+        // of the game's own, and a Gen 6 battle's buttons are drawn over the top screen (the
+        // touch screen itself shows the page when they can't be, and in a Gen 7 battle)
+        let one_screen = self.layout == Screens::OneScreen && self.orientation == Orientation::North;
+        let followed = if one_screen { follow_one_screen(&mut game.system, &mut self.director, &mut self.battle_buttons, self.bottom_popup) } else { None };
+        let shows = followed.unwrap_or(oras_mods::one_screen::Shows { layout: ScreenLayout::OneScreen { bottom: self.bottom_popup }, page: None });
+        if self.one_screen != shows.layout {
+            self.one_screen = shows.layout;
+            if let (true, Some(backend)) = (self.layout == Screens::OneScreen, &mut self.backend) {
+                backend.set_layout(shows.layout);
+            }
+        }
+        self.battle_buttons.show(shows.page.is_some());
+        self.panels = self.battle_buttons.panels(self.top_shape.width());
         game.count_frame();
         let sound = game.system.take_audio();
         // fast forward plays no sound, there is too much of it too soon
@@ -1748,7 +2032,14 @@ impl App {
     }
 
     fn present(&mut self, event_loop: &ActiveEventLoop) {
-        let overlay = self.interface(event_loop);
+        let mut overlay = self.interface(event_loop);
+        if let Some(window) = &self.window {
+            let size = window.inner_size();
+            let (top, _) = layout(size.width, size.height, self.arrangement(), self.orientation.screen_orientation(), self.top_shape.width(), self.active.integer_scale);
+            if let Some(top) = top.filter(|_| self.orientation == Orientation::North) {
+                self.battle_buttons.overlay(top, self.top_shape.width(), self.button_touch, &mut overlay);
+            }
+        }
         let blank = |screen: Screen| ((std::sync::Arc::new(Vec::new()), screen.width(), screen.height()), None);
         // the right eye's picture only while the 3D shows
         let stereo = self.active.stereo != settings::Stereo3d::Off;

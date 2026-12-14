@@ -152,14 +152,17 @@ final class GameStorage {
      */
     static void move(Context c, String id, boolean toCard, Progress progress) throws Exception {
         // the save lock: the game's process holds it while it runs, so a game that hasn't ended yet stops the move here
-        try (SaveArchive.Guard saves = SaveArchive.lock(c.getFilesDir(), id)) { moveLocked(c, id, toCard, progress); }
+        try (SaveArchive.Guard saves = SaveArchive.lock(c.getFilesDir(), id)) {
+            // before the game's files are checked: a move cut short may have left its game file switched out, and a texture
+            // import cut short could not be put right once its pack is somewhere else
+            GameImport.recover(c, id);
+            moveLocked(c, id, toCard, progress);
+        }
     }
 
     private static void moveLocked(Context c, String id, boolean toCard, Progress progress) throws Exception {
         synchronized (MOVING) {
             stop = false;
-            // before the game's files are checked: a move cut short may have left its game file switched out
-            recover(c, id);
             File version = GameImport.active(c, id);
             List<Part> parts = parts(c, id, version);
             File folder;

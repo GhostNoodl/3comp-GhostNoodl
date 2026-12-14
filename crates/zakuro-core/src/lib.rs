@@ -71,6 +71,8 @@ pub struct Config {
     pub enhancements: std::collections::BTreeMap<u64, Vec<String>>,
     /// how many times the console's resolution the host's GPU draws at.
     pub resolution: u32,
+    /// the bottom screen drawn at half that, see zakuro_gpu::bottom_scale.
+    pub half_res_bottom: bool,
     /// the Vulkan presenter's device, to draw on and show the screens
     /// straight from, when it can.
     pub device: Option<std::sync::Arc<zakuro_gpu::SharedDevice>>,
@@ -120,6 +122,7 @@ impl Default for Config {
             dlc: Vec::new(),
             enhancements: std::collections::BTreeMap::new(),
             resolution: 1,
+            half_res_bottom: false,
             device: None,
             clock: None,
             interpolate: false,
@@ -203,6 +206,9 @@ pub struct System {
     grown: [Option<(Vec<u8>, Screen)>; 3],
 
     pub exited: bool,
+    /// how many times a state has been put in place of the console, counted as soon as the first
+    /// of it is: a refused load leaves it, one that fails part way does not.
+    pub states_loaded: u64,
     pub broke: bool,
     /// everything the title wrote with svcOutputDebugString.
     pub debug_output: String,
@@ -214,6 +220,9 @@ pub struct System {
     showing: [Option<zakuro_gpu::ScreenRef>; 3],
     /// frame interpolation's count of the refreshes.
     pacing: Pacing,
+    /// whether frame interpolation may draw the next frame's picture in between, which a frontend turns off for a
+    /// while when the work of a refresh runs over its time, so the game keeps its speed rather than its smoothness.
+    pub twins_allowed: bool,
     /// the dynamic module loader's state.
     pub cro: cro::CroManager,
     /// what the cameras see, from the frontend.
@@ -324,6 +333,7 @@ impl System {
             tones: Vec::new(),
             config,
             exited: false,
+            states_loaded: 0,
             broke: false,
             debug_output: String::new(),
             unimplemented_svcs: BTreeSet::new(),
@@ -331,6 +341,7 @@ impl System {
             lcd_force_black: false,
             showing: [None, None, None],
             pacing: Pacing::default(),
+            twins_allowed: true,
             cro: cro::CroManager::default(),
             camera: None,
             microphone: None,
@@ -1109,7 +1120,7 @@ impl System {
         pacing.off_beat += (gap != 2) as u64;
         // the next frame is drawn in between too while the title keeps to
         // every other refresh
-        self.gpu.set_twins(gap == 2);
+        self.gpu.set_twins(gap == 2 && self.twins_allowed);
     }
 
     /// draws a picture in between each two of the title's own from now on,

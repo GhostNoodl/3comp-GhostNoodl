@@ -279,7 +279,7 @@ mod tests {
 
     /// a mod's exheader.bin takes the place of the game's when it is the
     /// game's own with its code made longer, and goes to 3dsrecomp, and one
-    /// that looks like another game's, or still encrypted, is left out.
+    /// that looks like another game's, or still encrypted, refuses the game.
     #[test]
     fn a_mods_exheader_is_taken_when_it_is_the_games() {
         let rom = rom("exheader", &[0; 8], &[]);
@@ -291,26 +291,28 @@ mod tests {
         write(&mods.join("code.bin"), &[0xAA; 12]);
         let laid = || {
             let mut title = zakuro_fs::Title::load(&rom).unwrap();
-            zakuro_core::mods::lay(&mut title, Some(&data_dir));
-            title.exheader.text.size
+            zakuro_core::mods::lay(&mut title, Some(&data_dir)).map(|()| title.exheader.text.size)
         };
-        assert_eq!(laid(), 12);
+        assert_eq!(laid().unwrap(), 12);
         let changes = Changes::read(&rom, None, PROGRAM_ID, Some(&data_dir)).unwrap().unwrap();
         assert_eq!(changes.exheader.as_deref().map(<[u8]>::len), Some(0x400));
         assert_eq!(changes.code.as_deref(), Some(&[0xAA; 12][..]));
 
         put(&mut exheader, 0x10, &0x0020_0000u32.to_le_bytes());
         write(&mods.join("exheader.bin"), &exheader);
-        assert_eq!(laid(), 8, "another game's exheader is left out");
-        assert!(Changes::read(&rom, None, PROGRAM_ID, Some(&data_dir)).unwrap().unwrap().exheader.is_none());
+        // another game's exheader refuses the game and its setup, naming it
+        assert!(laid().unwrap_err().to_string().contains("exheader.bin"), "another game's exheader is refused");
+        assert!(Changes::read(&rom, None, PROGRAM_ID, Some(&data_dir)).err().is_some_and(|error| error.contains("exheader.bin")));
 
         std::fs::remove_dir_all(data_dir).unwrap();
         std::fs::remove_file(rom).unwrap();
     }
 
     #[test]
-    fn modules_are_cro_files_and_static_crs() {
+    fn modules_are_cro_files_cro_archives_and_static_crs() {
         assert!(is_module("cro/Battle.cro") && is_module("Battle.CRO") && is_module("static.crs"));
+        assert!(is_module("cro.sarc") && is_module("data/CRO.SARC"));
         assert!(!is_module("cro/static.crs") && !is_module("cro/Battle.crr") && !is_module("a.bin"));
+        assert!(!is_module("layout.sarc") && !is_module("cro.sarc.bak"));
     }
 }

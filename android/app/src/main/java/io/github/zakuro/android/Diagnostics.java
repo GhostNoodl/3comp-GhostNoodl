@@ -17,12 +17,15 @@ final class Diagnostics {
 
     static String redact(String text) { return URI.matcher(text).replaceAll("<uri removed>"); }
 
+    /** The chip's name; Android 11 has no field for it, and reading one there is an Error, not an Exception. */
+    static String soc() { return Build.VERSION.SDK_INT >= 31 ? Build.SOC_MANUFACTURER + " " + Build.SOC_MODEL : Build.HARDWARE; }
+
     static String build(Context context) throws Exception {
         StringBuilder out = new StringBuilder("Zakuroishi diagnostics\n");
         android.content.pm.PackageInfo info = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
         out.append("App version: ").append(info.versionName).append(" (").append(info.getLongVersionCode()).append(")\n");
         out.append("Device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
-        out.append("SoC: ").append(Build.VERSION.SDK_INT >= 31 ? Build.SOC_MANUFACTURER + " " + Build.SOC_MODEL : Build.HARDWARE).append('\n');
+        out.append("SoC: ").append(soc()).append('\n');
         out.append("Android: ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
         out.append("Free storage: ").append(StorageDialog.size(new StatFs(context.getFilesDir().getAbsolutePath()).getAvailableBytes())).append('\n');
         out.append("Imported title IDs: ").append(String.join(", ", GameImport.importedIds(context.getFilesDir()))).append('\n');

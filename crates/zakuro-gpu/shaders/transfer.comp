@@ -27,6 +27,9 @@ layout(push_constant) uniform Transfer {
     // the surface row the input starts at, and the surface's height
     int source_row;
     int source_height;
+    // the input's image is at the output's scale shifted right by this, a buffer drawn at
+    // half the scale (see halve_for_draw in hardware.rs) read nearest
+    int source_shift;
 } transfer;
 
 uint expand(uint value, uint bits) {
@@ -63,7 +66,7 @@ void main() {
                 y = transfer.input_height - 1 - y;
             }
             int row = transfer.source_height - 1 - (transfer.source_row + y);
-            vec4 texel = imageLoad(source, ivec2(x, row));
+            vec4 texel = imageLoad(source, ivec2(x, row) >> transfer.source_shift);
             sum += quantize(uvec4(round(texel * 255.0)), transfer.input_format);
         }
     }

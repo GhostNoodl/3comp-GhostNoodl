@@ -23,7 +23,14 @@ final class CartArt {
     static { System.loadLibrary("zakuro_android"); }
     private CartArt() { }
 
-    private static native String nativeExtract(String rom, String icon, String banner);
+    private static native String nativeExtract(String rom, String icon, String banner, String model);
+
+    /**
+     * Written once the art is read by this version: its icon, banner picture and, when the banner can be baked, its 3D
+     * model (BannerView). Art read by an older version has no marker and is read again, so its model is made.
+     */
+    private static final String READ_MARK = "read-4";
+    private static final String MODEL_FILE = "banner_model.bin";
 
     private static File folder(Context c, String id) { return new File(c.getFilesDir(), "emblem/art/" + id); }
 
@@ -43,7 +50,12 @@ final class CartArt {
         if (!rom.isFile()) return "no game file";
         File folder = folder(c, id);
         if (!folder.isDirectory() && !folder.mkdirs()) return "can't make " + folder;
-        return nativeExtract(rom.getPath(), new File(folder, "icon.bin").getPath(), new File(folder, "banner.bin").getPath());
+        String problem = nativeExtract(rom.getPath(), new File(folder, "icon.bin").getPath(), new File(folder, "banner.bin").getPath(),
+                new File(folder, MODEL_FILE).getPath());
+        if (problem != null) return problem;
+        try { new File(folder, READ_MARK).createNewFile(); }
+        catch (java.io.IOException e) { return "can't mark the art read: " + e.getMessage(); }
+        return null;
     }
 
     /** The game's icon (48x48), or null before it is read. */
@@ -53,9 +65,16 @@ final class CartArt {
     /** The game's logo from its banner when the banner has one (a picture with transparency, as Echoes'), else null. */
     static Bitmap logo(Context c, String id) {
         Bitmap banner = banner(c, id);
-        return banner != null && banner.hasAlpha() && !opaque(banner) ? banner : null;
+        if (banner == null || (banner.hasAlpha() && !opaque(banner))) return banner;
+        banner.recycle();
+        return null;
     }
-    static boolean extracted(Context c, String id) { return new File(folder(c, id), "icon.bin").isFile(); }
+    /** The game's baked banner model (BannerView.read), or null: none (its banner can't be baked), or not read yet. */
+    static File model(Context c, String id) {
+        File model = new File(folder(c, id), MODEL_FILE);
+        return model.isFile() ? model : null;
+    }
+    static boolean extracted(Context c, String id) { return new File(folder(c, id), READ_MARK).isFile(); }
 
     /** w, h (little endian), RGBA. */
     private static Bitmap read(File file) {
@@ -93,18 +112,21 @@ final class CartArt {
         Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
 
         Bitmap icon = id == null ? null : icon(c, id);
-        if (icon != null) fillWithIcon(canvas, icon, new RectF(0, 0, w, h * 0.86f));
-        else {
+        if (icon != null) {
+            try { fillWithIcon(canvas, icon, new RectF(0, 0, w, h * 0.86f)); }
+            finally { icon.recycle(); }
+        } else {
             RectF art = new RectF(w * 0.07f, h * 0.06f, w * 0.93f, h * 0.76f);
             // the name, as large as fits on up to three lines
             paint.setColor(INK);
             paint.setTypeface(Typeface.create("serif", Typeface.BOLD));
             paint.setTextAlign(Paint.Align.CENTER);
             String[] lines = game.name.replace(": ", ":\n").replace("Fire Emblem ", "Fire Emblem\n").split("\n");
-            float size = art.height() / (lines.length + 0.6f);
-            paint.setTextSize(size);
-            for (String line : lines) size = Math.min(size, size * art.width() / Math.max(1f, paint.measureText(line)));
-            paint.setTextSize(size);
+            float base = art.height() / (lines.length + 0.6f), widest = 0f;
+            paint.setTextSize(base);
+            for (String line : lines) widest = Math.max(widest, paint.measureText(line));
+            shrinkText(paint, widest, art.width());
+            float size = paint.getTextSize();
             float y = art.centerY() - (lines.length - 1) * size * 0.6f;
             for (String line : lines) { canvas.drawText(line, art.centerX(), y - (paint.ascent() + paint.descent()) / 2, paint); y += size * 1.2f; }
         }
@@ -115,7 +137,9 @@ final class CartArt {
         paint.setTextAlign(Paint.Align.RIGHT);
         paint.setTextSize(h * 0.055f);
         paint.setLetterSpacing(0.08f);
-        canvas.drawText(game.code.replace("CTR-P-", "CTR-") + "-" + game.region(), w * 0.94f, h * 0.93f, paint);
+        String code = game.code.replace("CTR-P-", "CTR-") + "-" + game.region();
+        shrinkText(paint, paint.measureText(code), w * 0.88f);
+        canvas.drawText(code, w * 0.94f, h * 0.93f, paint);
         paint.setLetterSpacing(0f);
         if (id == null) {
             paint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
@@ -123,6 +147,26 @@ final class CartArt {
             paint.setTextSize(h * 0.045f);
             canvas.drawText("Not set up", w * 0.94f, h * 0.85f, paint);
         }
+        return label;
+    }
+
+    /** The blank cart's label, the one that adds a game: plain paper with a large + in a ring. aspect as for label. */
+    static Bitmap addLabel(float aspect) {
+        int w = LABEL_WIDTH, h = Math.round(LABEL_WIDTH / aspect);
+        Bitmap label = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(label);
+        canvas.drawColor(PAPER);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        paint.setColor(MUTED);
+        paint.setStyle(Paint.Style.STROKE);
+        float radius = Math.min(w, h) * 0.26f, cx = w / 2f, cy = h * 0.46f;
+        paint.setStrokeWidth(radius * 0.09f);
+        canvas.drawCircle(cx, cy, radius, paint);
+        paint.setStrokeWidth(radius * 0.16f);
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        float arm = radius * 0.5f;
+        canvas.drawLine(cx - arm, cy, cx + arm, cy, paint);
+        canvas.drawLine(cx, cy - arm, cx, cy + arm, paint);
         return label;
     }
 
@@ -160,10 +204,13 @@ final class CartArt {
         paint.setTextSize(h * 0.62f);
         paint.setLetterSpacing(0.1f);
         String text = code.replace("CTR-P-", "");
-        float width = paint.measureText(text);
-        if (width > w * 0.95f) paint.setTextSize(paint.getTextSize() * w * 0.95f / width);
+        shrinkText(paint, paint.measureText(text), w * 0.95f);
         canvas.drawText(text, w / 2f, h / 2f - (paint.ascent() + paint.descent()) / 2, paint);
         return b;
+    }
+
+    private static void shrinkText(Paint paint, float width, float available) {
+        if (width > available) paint.setTextSize(paint.getTextSize() * available / width);
     }
 
 }

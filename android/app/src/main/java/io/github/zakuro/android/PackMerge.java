@@ -238,6 +238,7 @@ final class PackMerge {
         try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(journal)))) {
             if (in.readInt() != MAGIC) throw new IOException("Not a texture import journal");
             File stage = new File(in.readUTF());
+            ImportPlan.safeName(stage.getName()); // "imports/.." has the right parent, and is the game's folder
             if (!stage.isAbsolute() || !stages.getAbsoluteFile().equals(stage.getParentFile())) throw new IOException("Bad stage path");
             String staged = checked(in.readUTF());
             List<String> removed = new ArrayList<>();

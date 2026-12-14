@@ -1,6 +1,9 @@
 //! NCCH containers (.cxi executables and .cfa archives) and their extended
 //! header.
 
+use sha2::{Digest, Sha256};
+
+use crate::exefs::{self, ExeFs};
 use crate::ncsd::MEDIA_UNIT;
 use crate::reader::Reader;
 use crate::FsError;
@@ -87,6 +90,46 @@ impl NcchHeader {
     /// decrypted dumps. Anything else needs the console's AES key scrambler.
     pub fn is_decrypted(&self) -> bool {
         self.flags[7] & 0x04 != 0
+    }
+
+    /// true when the partition can be read as it is (data is the partition, from its header on):
+    /// flagged NoCrypto; crypto method 0, the original key or a dump decrypted with its flags left
+    /// as they were, which an unreadable ExeFS shows later; or a newer method with NoCrypto clear,
+    /// as some decryptors leave a plaintext dump, when every hash stored over what that method
+    /// encrypts matches.
+    pub fn is_readable(&self, data: &[u8]) -> bool {
+        self.is_decrypted() || self.crypto_method() == 0 || self.stored_hashes_match(data)
+    }
+
+    /// the exheader's and the ExeFS superblock's hashes in the header, .code's in the ExeFS
+    /// header (method 1 and up encrypt .code with the newer key) and the RomFS superblock's
+    /// (all of the RomFS is under the newer key). encrypted data matches none of them.
+    fn stored_hashes_match(&self, data: &[u8]) -> bool {
+        let region = |offset: u64, size: u64| {
+            let start = usize::try_from(offset).ok()?;
+            data.get(start..start.checked_add(usize::try_from(size).ok()?)?)
+        };
+        let matches = |bytes: Option<&[u8]>, stored_at: usize| match (bytes, data.get(stored_at..stored_at + 0x20)) {
+            (Some(bytes), Some(stored)) => Sha256::digest(bytes).as_slice() == stored,
+            _ => false,
+        };
+        if !matches(region(Self::SIZE as u64, ExHeader::HASHED_SIZE as u64), 0x160)
+            || self.exefs_hash_size == 0
+            || !matches(region(self.exefs_offset, self.exefs_hash_size), 0x1C0)
+        {
+            return false;
+        }
+        let Some(header) = region(self.exefs_offset, exefs::HEADER_SIZE).and_then(|header| ExeFs::parse(header).ok()) else {
+            return false;
+        };
+        let Some(code) = header.find(".code") else {
+            return false;
+        };
+        let code_bytes = region(self.exefs_offset + exefs::HEADER_SIZE + code.offset, code.size);
+        if !code_bytes.is_some_and(|bytes| Sha256::digest(bytes).as_slice() == code.hash) {
+            return false;
+        }
+        !self.has_romfs() || (self.romfs_hash_size != 0 && matches(region(self.romfs_offset, self.romfs_hash_size), 0x1E0))
     }
 
     pub fn uses_fixed_key(&self) -> bool {

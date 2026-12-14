@@ -39,7 +39,7 @@ public final class SettingsBridgeCheck {
         // a wrong descriptor fails silently on the device (platform.rs discards the call's error)
         if(!java.contains("void askLoadAnyway(int slot, String why)") || !platform.contains("\"askLoadAnyway\","))
             throw new AssertionError("Load-anyway callback out of step: askLoadAnyway(int, String)");
-        for(String callback:new String[]{"updateNativeStats","showNativeMessage","showNativeError","showPauseMenu","closeSecondDisplay","showKeyboard","askLoadAnyway"})
+        for(String callback:new String[]{"updateNativeStats","showNativeMessage","showNativeError","showPauseMenu","quickSave","quickLoad","closeSecondDisplay","showKeyboard","askLoadAnyway"})
             if(!java.contains("void "+callback+"(") || !platform.contains("\""+callback+"\""))
                 throw new AssertionError("Missing callback: "+callback);
         if (!java.contains("String prepareSaves()") || !platform.contains("\"prepareSaves\", \"()Ljava/lang/String;\""))

@@ -12,11 +12,13 @@ import android.content.IntentFilter;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
-import android.graphics.Rect;
-import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
+import android.graphics.Insets;
+import android.graphics.Rect;
+import android.graphics.drawable.GradientDrawable;
 import android.hardware.display.DisplayManager;
 import android.os.BatteryManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -25,34 +27,47 @@ import android.util.Log;
 import android.util.TypedValue;
 import android.view.Display;
 import android.view.Gravity;
+import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.ViewGroup;
+import android.view.animation.DecelerateInterpolator;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
-import android.widget.CheckBox;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static io.github.zakuro.android.Glass.dp;
+
 /**
- * EmblemDS's launcher: the game picker (after the goldenrod-eterna/SinjohDS picker). On the main (touch) screen the
- * games are 3DS cartridges in a row (CartStage), each with a label made from its own icon and banner, and beside them,
- * on glass, a strip with the chosen game between its neighbours, then what can be done with it (play or set up, an
- * icon on the home screen, moving its files to or from a microSD card, its saves and setup), then "Automatically
- * start the last game on boot". A game that isn't set up is greyed out. A device with a second screen shows the
- * chosen game there (Showcase): its blurred backdrop, its logo and what it is, read from the player's own game file
- * (Backdrop). Both screens stand on the same ground, that game's blurred backdrop (Glass).
+ * EmblemDS's launcher: the game picker, in the style of a console's home menu (frosted glass, rounded corners, a
+ * dark and a light look: Glass.Look). Two views:
+ * <ul>
+ * <li>the top view (Showcase): the chosen game's HOME Menu banner (its 3D model, BannerView, or its picture) over its
+ * blurred HOME Menu art, and a pane with what it is (compatibility, region, DLC, what EmblemDS adds);
+ * <li>the grid (GameGrid): the installed games as 3D cartridges (CartStage) with labels from their own icons, 1x1, 2x2
+ * or 3x3 a page, and a blank cart with a + to add a game; the gear opens the EmblemDS settings page in its place.
+ * </ul>
+ * With two screens the top view is on the upper one and the grid on the lower one; with one, they sit side by side
+ * (held sideways) or one above the other (held upright). A blue cursor marks the chosen tile or line and flashes twice
+ * on a choice (CursorFrame). X opens the game's options and Y its mods and textures, in windows over the top view.
+ * Pictures and details are read from the player's own game file (CartArt, Backdrop).
  *
  * <p>The pictures are loaded once while the picker is open and let go when a game starts, so the picker costs the
  * game nothing.
@@ -68,52 +83,121 @@ public final class GamePicker extends Activity implements DisplayManager.Display
     private static final String TAG = "EmblemDS";
     /** Opened to choose: never starts a game by itself. */
     static final String EXTRA_CHOOSE = "emblem_choose";
-    /** Opened from a game's icon on the home screen (addToLauncher): start that game (its title ID). */
+    /** Opened from a game's icon on the home screen (HomeShortcut): start that game (its title ID). */
     static final String EXTRA_LAUNCH = "emblem_launch";
     /** A game starts this long after it is chosen even if the cart's seating never reports back. */
     private static final int SEAT_TIMEOUT_MS = 1200;
 
     private DisplayManager displayManager;
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private SecondScreen lowerScreen;
+    private SecondScreen secondScreen;
     private boolean resumed, starting;
-    private CartStage cartStage;
-    /** The second screen's view while it is shown, else null. */
+    private boolean waitingForLaunchConsent;
+    /** The background music (null: this build has none) and the picker's sounds. */
+    private MenuMusic menuMusic;
+    private MenuSounds sounds;
+    /** The splash over the picker while it plays, else null; it plays once for each start of the app. */
+    private FrameLayout splash;
+    private static boolean splashPlayed;
+    private String pendingStartNote;
+    private Runnable pendingOpen;
+    /** The top view while it is shown (here or on the other screen), else null. */
     private Showcase showcase;
-    /** The screens' ground: the chosen game's blurred backdrop (here, and under the strip on a second screen). */
-    private final Glass.Ground ground = new Glass.Ground(), secondGround = new Glass.Ground();
+    /** The grid while it is shown (here or on the other screen), else null. */
+    private GameGrid grid;
+    /** Both displays follow the same clock, including across a screen swap. */
+    private final Ground.Clock wallClock = new Ground.Clock();
+    private Glass.Look look;
     /** Each set-up game's pictures and details, by title ID, loaded while the picker is open (releaseArt). */
-    private final Map<String, Bitmap> backdrops = new HashMap<>(), logos = new HashMap<>();
+    private final Map<String, Bitmap> logos = new HashMap<>(), tileArt = new HashMap<>();
     private final Map<String, Map<String, String>> details = new HashMap<>();
+    private final Set<String> readingCarts = new HashSet<>(), failedCarts = new HashSet<>();
+    private final Set<String> readingBackdrops = new HashSet<>(), failedBackdrops = new HashSet<>();
 
-    /** The games in the row's order: their installed title IDs (null: not set up). */
+    /** The games in EmblemGames.ALL's order: their installed title IDs (null: not set up). */
     private List<String> ids = new ArrayList<>();
-    /** The chosen game: its index in EmblemGames.ALL, in the strip's middle and on the top screen. */
+    /** Catalog index for game actions, independent of where the cart is parked. */
     private int game;
-    /** The lower screen's lines for the chosen game (then the auto-start option), what each does, and the pointed-at one. */
+    private PickerLayout layout;
+    private PickerLayout.Entry inside;
+    private boolean lifting;
+    private AlertDialog naming;
+    private EditText nameField;
+    private PickerLayout.Entry editingFolder;
+    private String nameDraft;
+    // A folder points to a member so the current game and shortcuts retain their launch ID.
+    private final List<Integer> tiles = new ArrayList<>();
+    private static final int ADD_TILE = -1;
+
+    /** The windows: over the top view (OPTIONS, MODS, ADD), or in the grid's place (SETTINGS, the app's own). */
+    private enum PickerWindow { NONE, OPTIONS, MODS, SETTINGS, FOLDER }
+    private PickerWindow window = PickerWindow.NONE;
+    private final Map<String, String> windowValues = new HashMap<>();
+    /** The open window's lines, what each does, and the pointed-at one; its cursor. */
     private final List<View> rows = new ArrayList<>();
     private final List<Runnable> rowActions = new ArrayList<>();
     private int selected;
+    /** The settings page's volume slider and its line's index (-1: none). */
+    private SeekBar volumeBar;
+    private int volumeRow = -1;
     private LinearLayout listColumn;
-    /** The note under the strip: a move's question, progress or outcome, or what an action said; null for none. */
+    private ScrollView windowScroll;
+    private CursorFrame windowCursor, flashCursor;
+    /** What the windows offer for the chosen game (its saves, update, enhancements, driver, mods), and their jobs. */
+    private final GameMenus menus = new GameMenus(new GameMenus.Host() {
+        @Override public Activity activity() { return GamePicker.this; }
+        @Override public void refresh() {
+            if (isFinishing() || isDestroyed()) return;
+            if (window != PickerWindow.NONE) fillWindow();
+            if (!starting) showGame();
+        }
+        @Override public void openPage(String id) { GamePicker.this.openPage(id); }
+        @Override public void play(String id) {
+            if (id.equals(installedId(game))) { closeWindow(); GamePicker.this.play(); }
+        }
+    });
+    /** The window's note: a move's question, progress or outcome, or what an action said; null for none. */
     private String note;
     private TextView noteText;
     /** A move waiting to be confirmed: to the card (true) or to internal storage (false); null for none. */
     private Boolean confirmMove;
+    private int moveRequest;
     private boolean bPressedHere;
     /** The move's warning is shown (askMove measured), and whether it said the game is running (runMove rechecks). */
     private boolean moveReady, moveWarnedRunning;
     private boolean moving;
     /** Play the chosen game once the picker shows (its home-screen icon was tapped while another game ran). */
-    private boolean playWhenShown;
-    private TextView statusName, statusClock;
+    private String playWhenShown;
+    /** The right stick's push on the top view's pane (-1 up .. 1 down; 0 at rest), repeated while held. */
+    private float stickScroll;
+    private final Runnable scrollStep = new Runnable() {
+        @Override public void run() {
+            if (stickScroll == 0f) return;
+            if (!inputLocked()) {
+                if (windowScroll != null) windowScroll.smoothScrollBy(0, Math.round(stickScroll * windowScroll.getHeight() * 0.25f));
+                else if (showcase != null) showcase.scrollInfo(stickScroll);
+            }
+            handler.postDelayed(this, STICK_REPEAT_MS);
+        }
+    };
+    private static final long STICK_REPEAT_MS = 90;
+    private static final float STICK_DEAD_ZONE = 0.35f;
+    private int batteryPercent = -1;
     private final BroadcastReceiver statusReceiver = new BroadcastReceiver() {
-        @Override public void onReceive(Context context, Intent intent) { showStatus(); }
+        @Override public void onReceive(Context context, Intent intent) {
+            if (Intent.ACTION_BATTERY_CHANGED.equals(intent.getAction())) {
+                int level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1), scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+                batteryPercent = level >= 0 && scale > 0 ? Math.round(100f * level / scale) : -1;
+            }
+            showStatus();
+        }
     };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (Build.VERSION.SDK_INT >= 33) getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::back);
         EmblemGames.migrate(this);
         displayManager = getSystemService(DisplayManager.class);
         displayManager.registerDisplayListener(this, handler);
@@ -123,8 +207,8 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         String current = direct != null ? direct : EmblemGames.current(this);
         // Straight into a game: the one whose home-screen icon was tapped, the only one, or the last one played when
         // the player asked for that. Not after a failed start, when the game's page shows instead to fix its files; not
-        // with its card out; and from an icon, not over another game still running (the picker asks first).
-        if ((direct != null || !choosing && current != null && (installed.size() == 1 || EmblemGames.autoStart(this)))
+        // with its card out; and not over another game still running (the picker asks first).
+        if (savedInstanceState == null && (direct != null || !choosing && current != null && (installed.size() == 1 || EmblemGames.autoStart(this)))
                 && GameStorage.place(this, current) != GameStorage.Place.CARD_MISSING) {
             if (EmblemGames.launchFailed(this, current) || EmblemGames.setupUnfinished(this, current)) {
                 startActivity(new Intent(this, ExaltHome.class).putExtra(ExaltHome.EXTRA_GAME, current));
@@ -132,18 +216,45 @@ public final class GamePicker extends Activity implements DisplayManager.Display
                 return;
             }
             String running = runningGame(this);
-            if (direct == null || running == null || running.equals(direct)) {
-                if (!askDiagnostics(() -> launchNow(current))) launchNow(current);
+            if (running == null || running.equals(current)) {
+                waitingForLaunchConsent = askDiagnostics(() -> launchNow(current));
+                if (!waitingForLaunchConsent) launchNow(current);
                 return;
             }
-            playWhenShown = true;
+            playWhenShown = current;
         }
-        loadGames();
-        String pointAt = current;
-        game = 0;
-        for (int i = 0; i < ids.size(); i++) if (pointAt != null && pointAt.equals(ids.get(i))) game = i;
         moveToMainDisplay();
+        if (isFinishing()) return;
+        // a game's session that ended without closing (a crash, a kill) is saved now; one started from here saves its own
+        if (savedInstanceState == null) FlightLog.saveLeftovers(this);
+        loadGames();
+        sounds = MenuSounds.get(this);
+        // the track is rolled here: one for each time the picker is loaded
+        if (MenuMusic.available(this)) menuMusic = new MenuMusic(this);
+        game = current != null ? Math.max(0, ids.indexOf(current)) : 0;
+        if (savedInstanceState != null) {
+            game = savedInstanceState.getInt("game", game);
+            if (savedInstanceState.getBoolean("inside")) inside = layout.folderOf(installedId(game));
+            window = PickerWindow.valueOf(savedInstanceState.getString("openWindow", PickerWindow.NONE.name()));
+            selected = savedInstanceState.getInt("row");
+            note = savedInstanceState.getString("note");
+            String id = installedId(game);
+            if (id != null && id.equals(savedInstanceState.getString("moveTitle"))) measureMove(id, savedInstanceState.getBoolean("moveToCard"));
+        }
         askDiagnostics(null);
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putInt("game", game);
+        state.putBoolean("inside", inside != null || lifting);
+        state.putString("openWindow", window.name());
+        state.putInt("row", selected);
+        state.putString("note", note);
+        if (confirmMove != null) {
+            state.putString("moveTitle", installedId(game));
+            state.putBoolean("moveToCard", confirmMove);
+        }
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -151,11 +262,13 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         setIntent(intent);
         // a game's home-screen icon while the picker is open: that game, started as with Play (onResume)
         String direct = launchRequest(intent);
-        if (direct != null && !moving) {
+        if (direct != null && !moving && !menus.busy() && !starting && !waitingForLaunchConsent && !isFinishing()) {
+            closeWindow();
             loadGames();
+            inside = null;
+            lifting = false;
             game = Math.max(0, ids.indexOf(direct));
-            confirmMove = null; note = null;
-            playWhenShown = true;
+            playWhenShown = direct;
         }
     }
 
@@ -169,12 +282,30 @@ public final class GamePicker extends Activity implements DisplayManager.Display
     protected void onResume() {
         super.onResume();
         resumed = true;
-        starting = false;
-        loadGames();
-        loadArt();
-        placeList();
-        if (lowerScreen != null || listColumn != null) refill();
-        if (playWhenShown) { playWhenShown = false; handler.post(this::play); }
+        if (!starting && !waitingForLaunchConsent && !isFinishing()) {
+            loadGames();
+            loadArt();
+            if (!placeList()) {
+                fillGrid();
+                showGame();
+                if (window != PickerWindow.NONE) fillWindow();
+            }
+            if (pendingStartNote != null) {
+                showNote(pendingStartNote);
+                pendingStartNote = null;
+            }
+        }
+        if (pendingOpen != null) {
+            Runnable open = pendingOpen;
+            pendingOpen = null;
+            open.run();
+        }
+        if (showcase != null && showcase.isAttachedToWindow()) showcase.resume();
+        if (grid != null && grid.isAttachedToWindow()) grid.resume();
+        if (!starting && !waitingForLaunchConsent && !isFinishing()) showSplash();
+        if (splash == null && grid != null) grid.enter();
+        playShortcut();
+        syncPlayback();
         IntentFilter status = new IntentFilter(Intent.ACTION_TIME_TICK);
         status.addAction(Intent.ACTION_TIME_CHANGED);
         status.addAction(Intent.ACTION_BATTERY_CHANGED);
@@ -185,15 +316,33 @@ public final class GamePicker extends Activity implements DisplayManager.Display
     @Override
     protected void onPause() {
         resumed = false;
+        suspendNaming();
+        if (editingFolder != null) {
+            if (layout.rename(editingFolder, nameDraft)) PickerLayout.save(this, layout);
+            editingFolder = null;
+            nameDraft = null;
+        }
+        restoreLift();
+        if (splash != null) endSplash(splash);
+        bPressedHere = false;
+        if (flashCursor != null) { flashCursor.cancelFlash(); flashCursor = null; }
+        if (windowCursor != null) windowCursor.stopBump();
+        stickScroll = 0f;
+        handler.removeCallbacks(scrollStep);
+        if (showcase != null) showcase.pause();
+        if (grid != null) grid.pause();
+        syncPlayback();
         unregisterReceiver(statusReceiver);
-        dismissLowerScreen();
+        dismissSecondScreen();
         super.onPause();
     }
 
     @Override
     protected void onDestroy() {
         displayManager.unregisterDisplayListener(this);
-        dismissLowerScreen();
+        menus.reset();
+        if (menuMusic != null) menuMusic.release();
+        releaseViews();
         handler.removeCallbacksAndMessages(null);
         releaseArt();
         super.onDestroy();
@@ -207,7 +356,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
     /** Asks once (in a build with a diagnostics server) whether to share anonymous diagnostics; true while it asks. */
     private boolean askDiagnostics(Runnable then) {
         if (!ExaltTelemetry.available(this) || ExaltTelemetry.consent(this) != null) return false;
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Share anonymous diagnostics?")
+        Palette.question(this, false).setTitle("Share anonymous diagnostics?")
                 .setMessage(ExaltTelemetry.QUESTION).setCancelable(false)
                 .setPositiveButton("Share", (x, w) -> { ExaltTelemetry.setConsent(this, true); if (then != null) then.run(); })
                 .setNegativeButton("No thanks", (x, w) -> { ExaltTelemetry.setConsent(this, false); if (then != null) then.run(); })
@@ -218,41 +367,56 @@ public final class GamePicker extends Activity implements DisplayManager.Display
     // --- the games --------------------------------------------------------------------------------
 
     private void loadGames() {
+        if (layout == null) layout = PickerLayout.load(this);
+        String previous = installedId(game);
         ids = EmblemGames.installedIds(this);
-        // Art the picker has not read yet (a game set up before EmblemDS, or before the showcase): read now, off the
-        // main thread
+        if ((window == PickerWindow.OPTIONS || window == PickerWindow.MODS)
+                && !java.util.Objects.equals(previous, installedId(game))) closeWindow();
         for (String id : ids) {
-            if (id != null && !CartArt.extracted(this, id)) {
-                Context app = getApplicationContext();
-                new Thread(() -> {
-                    String problem = CartArt.extract(app, id);
-                    if (problem != null) Log.w(TAG, "Cart art of " + id + ": " + problem);
-                    else handler.post(() -> { if (!isDestroyed()) refreshCarts(); });
-                }, "emblem-cart-art").start();
-            }
-            // not read yet, or read before the game's texture pack changed (shown meanwhile)
-            if (id != null && !Backdrop.current(this, id)) {
-                Context app = getApplicationContext();
-                new Thread(() -> {
-                    if (Backdrop.extract(app, id) == null) handler.post(() -> {
-                        if (isDestroyed() || starting) return;
-                        // the old pictures may still be on screen: dropped, not recycled
-                        backdrops.remove(id); logos.remove(id); details.remove(id);
-                        loadArt();
-                        showGame();
-                        if (listColumn != null && !moving && confirmMove == null) fillList();
-                    });
-                }, "emblem-backdrop").start();
-            }
+            if (id == null) continue;
+            if (!failedCarts.contains(id) && !readingCarts.contains(id) && !CartArt.extracted(this, id)) extractArt(id, true);
+            if (!failedBackdrops.contains(id) && !readingBackdrops.contains(id) && !Backdrop.current(this, id)) extractArt(id, false);
         }
+    }
+
+    private void extractArt(String id, boolean cart) {
+        Set<String> reading = cart ? readingCarts : readingBackdrops;
+        Set<String> failed = cart ? failedCarts : failedBackdrops;
+        reading.add(id);
+        Context app = getApplicationContext();
+        // reading the game file again can rename a game 3comp doesn't know (EmblemGames.rename)
+        String nameBefore = nameOf(id);
+        new Thread(() -> {
+            String problem;
+            try { problem = cart ? CartArt.extract(app, id) : Backdrop.extract(app, id); }
+            catch (RuntimeException e) {
+                if (!cart) Log.w(TAG, "Backdrop of " + id, e);
+                problem = e.toString();
+            }
+            if (cart && problem != null) Log.w(TAG, "Cart art of " + id + ": " + problem);
+            boolean success = problem == null;
+            handler.post(() -> {
+                reading.remove(id);
+                if (!success) { failed.add(id); return; }
+                if (isDestroyed() || isFinishing()) return;
+                if (!cart) {
+                    // The old pictures can still be on screen while the replacement fades in.
+                    logos.remove(id); details.remove(id);
+                }
+                if (!resumed || starting) return;
+                loadArt();
+                // Drop and cancel both rebuild the tiles. Replacing them sooner would lose the pickup.
+                if (grid != null && !grid.carrying() && (cart || !java.util.Objects.equals(nameBefore, nameOf(id)))) fillGrid();
+                if (id.equals(installedId(game)) || chosenFolder() != null) showGame();
+            });
+        }, cart ? "emblem-cart-art" : "emblem-backdrop").start();
     }
 
     /** Loads the set-up games' pictures and details that aren't loaded yet (small: a few hundred kilobytes). */
     private void loadArt() {
         for (String id : ids) {
             if (id == null || !Backdrop.extracted(this, id) || details.containsKey(id)) continue;
-            Bitmap backdrop = Backdrop.backdrop(this, id), logo = Backdrop.logo(this, id);
-            if (backdrop != null) backdrops.put(id, backdrop);
+            Bitmap logo = Backdrop.logo(this, id);
             if (logo != null) logos.put(id, logo);
             details.put(id, Backdrop.info(this, id));
         }
@@ -260,32 +424,51 @@ public final class GamePicker extends Activity implements DisplayManager.Display
 
     /** Lets go of every picture the picker holds: a game is starting, or the picker is closing. */
     private void releaseArt() {
-        if (showcase != null) showcase.clear();
-        ground.set(null);
-        secondGround.set(null);
-        if (cartStage != null) cartStage.release();
-        if (listColumn != null) listColumn.removeAllViews(); // the strip shows the logos
-        for (Bitmap b : backdrops.values()) b.recycle();
+        for (CartStage.Card card : cards.values()) recycleCard(card);
+        cards.clear();
         for (Bitmap b : logos.values()) b.recycle();
-        backdrops.clear();
+        for (Bitmap b : tileArt.values()) b.recycle();
         logos.clear();
+        tileArt.clear();
         details.clear();
     }
 
-    private List<CartStage.Card> cards(CartStage stage) {
-        List<CartStage.Card> cards = new ArrayList<>();
-        for (int i = 0; i < EmblemGames.ALL.length; i++) {
-            EmblemGames.Entry game = EmblemGames.ALL[i];
-            String id = ids.get(i);
-            boolean art = id != null && CartArt.extracted(this, id);
-            cards.add(new CartStage.Card(game.code + (id == null ? "" : art ? "/art" : "/set"),
-                    CartArt.label(this, game, id, stage.labelAspect()), CartArt.backCode(game.code)));
+    /**
+     * A game's cart for the grid (index in EmblemGames.ALL, or ADD_TILE for the blank one that adds a game), made once
+     * and kept while its key holds: the key changes when its label must be made again (its art was read), and the
+     * same card keeps the cart's place and motion on the grid.
+     */
+    private CartStage.Card card(int index, float labelAspect) {
+        String key;
+        if (index == ADD_TILE) key = "add";
+        else {
+            String id = installedId(index);
+            key = id + (CartArt.extracted(this, id) ? "/art/" : "/set/") + EmblemGames.ALL[index].name;
         }
-        return cards;
+        CartStage.Card card = cards.get(key);
+        if (card == null) {
+            if (index == ADD_TILE) card = new CartStage.Card(key, CartArt.addLabel(labelAspect), CartArt.backCode(""));
+            else {
+                EmblemGames.Entry entry = EmblemGames.ALL[index];
+                card = new CartStage.Card(key, CartArt.label(this, entry, installedId(index), labelAspect), CartArt.backCode(entry.code));
+            }
+            cards.put(key, card);
+        }
+        return card;
     }
 
-    private void refreshCarts() {
-        if (cartStage != null) cartStage.setCarts(cards(cartStage), game);
+    /** The name the picker shows for a game set up, or null. */
+    private static String nameOf(String id) {
+        EmblemGames.Entry entry = EmblemGames.entry(id);
+        return entry == null ? null : entry.name;
+    }
+
+    /** The grid's carts by key (card). */
+    private final Map<String, CartStage.Card> cards = new HashMap<>();
+
+    private static void recycleCard(CartStage.Card card) {
+        if (card.label != null) card.label.recycle();
+        if (card.back != null && card.back != card.label) card.back.recycle();
     }
 
     // --- screens ----------------------------------------------------------------------------------
@@ -304,200 +487,632 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         }
     }
 
-    /**
-     * Devices whose main display (where Android puts the picker's window) is their bottom screen, by Build.MODEL. Android
-     * says nothing of where a screen sits, and both screens of these devices take touch, so it is known per device:
-     * the Retroid Pocket Duo's main display is its 1920x1080 bottom screen, the 1280x960 one above it the second. On
-     * any other device (the AYN Thor) the main display is the top screen.
-     */
-    private static final java.util.Set<String> MAIN_AT_BOTTOM = java.util.Collections.singleton("Retroid Pocket Duo");
+    private static final String SWAP_SCREENS_PREF = "picker_swap_screens";
 
-    /** Whether the main display is the device's bottom screen. */
-    private static boolean mainIsBottom() {
-        return MAIN_AT_BOTTOM.contains(android.os.Build.MODEL);
-    }
+    private boolean screensSwapped() { return Exalt.prefs(this).getBoolean(SWAP_SCREENS_PREF, false); }
 
-    /** The second built-in panel: the lowest-numbered public display other than the main one (a TV added later is higher). */
-    private Display lowerDisplay() {
+    /** The lowest-numbered usable public display other than the activity's. */
+    private Display secondDisplay() {
         int own = getDisplay() != null ? getDisplay().getDisplayId() : Display.DEFAULT_DISPLAY;
         Display lowest = null;
         for (Display d : displayManager.getDisplays()) {
             int id = d.getDisplayId();
-            if (id == own || id == Display.DEFAULT_DISPLAY || !d.isValid() || (d.getFlags() & Display.FLAG_PRIVATE) != 0) continue;
+            if (id == own || !d.isValid() || d.getState() == Display.STATE_OFF || (d.getFlags() & Display.FLAG_PRIVATE) != 0) continue;
             if (lowest == null || id < lowest.getDisplayId()) lowest = d;
         }
-        return lowest != null && lowest.getState() != Display.STATE_OFF ? lowest : null;
+        return lowest;
     }
 
-    /**
-     * The strip and its lines go on the bottom screen and the chosen game on the top one. With the main display at the
-     * bottom (mainIsBottom): the carts beside the strip here, the showcase on the other screen. With it on top: the
-     * carts here, the strip on the other screen. With one screen: the carts beside the strip.
-     */
-    private void placeList() {
-        if (!resumed || isFinishing() || starting) { dismissLowerScreen(); return; }
-        Display lower = lowerDisplay();
-        if (lowerScreen != null && lower != null && lowerScreen.getDisplay().getDisplayId() == lower.getDisplayId()) return;
-        dismissLowerScreen();
-        if (lower != null) {
-            boolean bottomHere = mainIsBottom();
+    /** Builds each pane on its host display and returns whether the views changed. */
+    private boolean placeList() {
+        if (!resumed || isFinishing() || isDestroyed() || starting || waitingForLaunchConsent) return false;
+        Glass.Look wanted = Glass.look(this);
+        Display display = secondDisplay();
+        boolean swapped = screensSwapped();
+        String single = "one:" + layoutKey(this);
+        String where = display == null ? single : "two:" + display.getDisplayId() + ":" + swapped + ":"
+                + layoutKey(this) + ":" + layoutKey(createDisplayContext(display));
+        if (wanted == look && where.equals(placed) && (display == null || secondScreen != null && secondScreen.isShowing())) return false;
+        releaseViews();
+        look = wanted;
+        if (display != null) {
             try {
-                lowerScreen = new SecondScreen(this, lower, !bottomHere);
-                lowerScreen.show();
-                setContentView(mainScreen(!bottomHere, bottomHere));
-                fullscreen(getWindow());
-                showGame();
-                return;
+                SecondScreen screen = new SecondScreen(this, display, swapped);
+                secondScreen = screen;
+                screen.setOnDismissListener(dialog -> {
+                    if (secondScreen != screen) return;
+                    secondScreen = null;
+                    placed = null;
+                    placeList();
+                });
+                screen.show();
+                setScreen(swapped ? gridScreen(this) : topScreen(this));
+                placed = where;
+                afterViews();
+                return true;
             } catch (WindowManager.InvalidDisplayException | WindowManager.BadTokenException e) {
-                Log.w(TAG, "Could not show the picker on display " + lower.getDisplayId() + ": " + e);
-                lowerScreen = null;
-                showcase = null;
-                listColumn = null;
+                Log.w(TAG, "Could not show the picker on display " + display.getDisplayId(), e);
+                releaseViews();
             }
         }
-        setContentView(mainScreen(true, true));
-        fullscreen(getWindow());
-        showGame();
+        setScreen(oneScreen());
+        placed = single;
+        afterViews();
+        return true;
     }
 
-    private void dismissLowerScreen() {
-        if (lowerScreen != null) {
-            if (showcase != null) showcase.clear();
-            try { lowerScreen.dismiss(); } catch (RuntimeException ignored) { }
-            lowerScreen = null;
-            showcase = null;
+    /** Refresh-rate and brightness events leave this key alone. */
+    private static String layoutKey(Context c) {
+        Configuration cfg = c.getResources().getConfiguration();
+        return cfg.orientation + ":" + cfg.screenWidthDp + ":" + cfg.screenHeightDp + ":" + cfg.densityDpi + ":" + cfg.fontScale;
+    }
+
+    private String placed;
+
+    private void setScreen(View content) {
+        setContentView(withWallpaper(content));
+        fullscreen(getWindow(), content);
+    }
+
+    /** One continuous wallpaper under both halves on a single display. Insets stay on the content. */
+    private View withWallpaper(View content) {
+        if (content == showcase) {
+            wallClock.cover(content, look);
+            return content;
         }
+        FrameLayout screen = new FrameLayout(content.getContext());
+        View wall = new View(content.getContext());
+        wallClock.cover(wall, look);
+        screen.addView(wall, new FrameLayout.LayoutParams(-1, -1));
+        screen.addView(content, new FrameLayout.LayoutParams(-1, -1));
+        grid.wallpaper(wall);
+        return screen;
     }
 
-    private static void fullscreen(Window window) {
+    /** New views show the chosen game and rebuild the open window with its current state. */
+    private void afterViews() {
+        fillGrid();
+        showGame();
+        showStatus();
+        if (window != PickerWindow.NONE) buildWindow();
+        if (editingFolder != null) {
+            // The replacement grid needs its own window token before the editor can attach.
+            GameGrid host = grid;
+            host.post(() -> {
+                if (resumed && host == grid && editingFolder != null && naming == null
+                        && layout.entries().contains(editingFolder)) nameFolder(editingFolder);
+            });
+        }
+        if (splashPlayed && splash == null && grid != null) grid.enter();
+    }
+
+    private void releaseViews() {
+        suspendNaming();
+        restoreLift();
+        flashCursor = null;
+        bPressedHere = false;
+        if (showcase != null) { showcase.release(); showcase = null; }
+        if (grid != null) { grid.release(); grid = null; }
+        rows.clear(); rowActions.clear();
+        volumeBar = null;
+        listColumn = null; noteText = null; windowScroll = null; windowCursor = null;
+        dismissSecondScreen();
+    }
+
+    private void dismissSecondScreen() {
+        SecondScreen screen = secondScreen;
+        if (screen == null) return;
+        secondScreen = null;
+        placed = null;
+        screen.dismiss();
+    }
+
+    private static void fullscreen(Window window, View root) {
         if (window == null) return;
+        WindowManager.LayoutParams attrs = window.getAttributes();
+        attrs.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        window.setAttributes(attrs);
         window.setDecorFitsSystemWindows(false);
         WindowInsetsController c = window.getInsetsController();
         if (c != null) { c.hide(WindowInsets.Type.systemBars()); c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE); }
+        int left = root.getPaddingLeft(), top = root.getPaddingTop(), right = root.getPaddingRight(), bottom = root.getPaddingBottom();
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            // the cutout and any bars shown; not the gesture areas, which the hidden bars still reserve on handhelds
+            Insets safe = insets.getInsets(WindowInsets.Type.displayCutout() | WindowInsets.Type.systemBars());
+            if (v instanceof Showcase) ((Showcase) v).setSafeInsets(safe);
+            else v.setPadding(left + safe.left, top + safe.top, right + safe.right, bottom + safe.bottom);
+            return insets;
+        });
+        root.requestApplyInsets();
     }
 
-    /**
-     * The carts on the chosen game's ground; withList: the strip and its lines beside them; withStatus: the status
-     * strip above them (else the showcase has it). The cart stage is drawn over the window, so nothing may overlap it.
-     */
-    private View mainScreen(boolean withStatus, boolean withList) {
-        LinearLayout screen = new LinearLayout(this);
-        screen.setOrientation(LinearLayout.VERTICAL);
-        screen.setBackground(ground);
-        int pad = dp(this, 18);
+    /** The top view (Showcase), its buttons wired to the picker. */
+    private View topScreen(Context c) {
+        showcase = new Showcase(c, look, new Showcase.Actions() {
+            @Override public void play() { if (!inputLocked() && grid != null && window == PickerWindow.NONE) grid.activate(); }
+            @Override public void options() { chooseWindow(PickerWindow.OPTIONS); }
+            @Override public void mods() { chooseWindow(PickerWindow.MODS); }
+        });
+        return showcase;
+    }
+
+    /** The grid on the game's ground. */
+    private View gridScreen(Context c) {
+        FrameLayout screen = new FrameLayout(c);
+        int pad = dp(c, 16);
         screen.setPadding(pad, pad, pad, pad);
-        statusName = statusClock = null;
-        if (withStatus) {
-            LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(-1, -2);
-            sp.bottomMargin = dp(this, 12);
-            screen.addView(statusBar(), sp);
-        }
-        // A phone held upright: the carts above the strip and its lines, which need the height more than the carts do
-        boolean upright = withList && getResources().getConfiguration().orientation == Configuration.ORIENTATION_PORTRAIT;
-        LinearLayout across = new LinearLayout(this);
-        across.setOrientation(upright ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams cartsLp = upright ? new LinearLayout.LayoutParams(-1, 0, 0.8f) : new LinearLayout.LayoutParams(0, -1, 1.15f);
-        cartStage = CartStage.create(this);
-        if (cartStage != null) {
-            across.addView(cartStage, cartsLp);
-            refreshCarts();
-        } else {
-            TextView name = Glass.text(this, "EmblemDS", 40, Glass.INK, true);
-            name.setGravity(Gravity.CENTER);
-            across.addView(name, cartsLp);
-        }
-        if (withList) {
-            LinearLayout.LayoutParams lp = upright ? new LinearLayout.LayoutParams(-1, 0, 1.2f) : new LinearLayout.LayoutParams(0, -1, 1f);
-            if (upright) lp.topMargin = dp(this, 12); else lp.leftMargin = dp(this, 16);
-            across.addView(listScreen(this), lp);
-        }
-        screen.addView(across, new LinearLayout.LayoutParams(-1, 0, 1));
+        grid = new GameGrid(c, look, new GameGrid.Listener() {
+            @Override public void chosen(int item, boolean pageTurned, int direction) {
+                sound(pageTurned ? MenuSounds.Sound.PAGE : MenuSounds.Sound.HOVER);
+                chooseGame(tiles.get(item), direction);
+            }
+
+            @Override public void activate(CursorFrame cursor, int item) {
+                if (window != PickerWindow.NONE || item < 0 || item >= tiles.size()) return;
+                int index = tiles.get(item);
+                flashChoice(cursor, () -> {
+                    if (item >= tiles.size() || tiles.get(item) != index || index != game) return;
+                    if (index == ADD_TILE) addGame();
+                    else if (chosenFolder() != null) {
+                        inside = chosenFolder();
+                        game = ids.indexOf(inside.games().get(0));
+                        refreshGrid();
+                    } else play();
+                });
+            }
+
+            @Override public boolean inputLocked() { return GamePicker.this.inputLocked(); }
+
+            @Override public boolean choiceLocked() { return inputLocked() || moving || menus.busy(); }
+
+            @Override public void leaveFolder(boolean carry) {
+                closeWindow();
+                inside = null;
+                lifting = carry;
+                refreshGrid();
+            }
+
+            @Override public void drop(int position, int target) { dropCart(position, target); }
+
+            @Override public void cancel() {
+                restoreLift();
+                refreshGrid();
+            }
+
+            @Override public void settings() { toggleWindow(PickerWindow.SETTINGS); }
+        });
+        screen.addView(grid, new FrameLayout.LayoutParams(-1, -1));
         return screen;
     }
 
-    /** The chosen game's name on the left; the time and the battery's charge on the right. */
-    private View statusBar() {
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setBackground(Glass.panel(this, Glass.CHIP_RADIUS + 4));
-        bar.setPadding(dp(this, 18), dp(this, 8), dp(this, 18), dp(this, 8));
-        statusName = Glass.text(this, "", 16, Glass.INK, true);
-        statusName.setSingleLine(true);
-        statusName.setEllipsize(android.text.TextUtils.TruncateAt.END); // a long name beside the clock on a phone held upright
-        bar.addView(statusName, new LinearLayout.LayoutParams(0, -2, 1));
-        statusClock = Glass.text(this, "", 16, Glass.INK, true);
-        statusClock.setSingleLine(true);
-        bar.addView(statusClock);
-        showStatus();
-        return bar;
+    /** One screen: the top view and the grid side by side (held sideways) or one above the other (held upright). */
+    private View oneScreen() {
+        boolean upright = getResources().getConfiguration().orientation == Configuration.ORIENTATION_PORTRAIT;
+        LinearLayout screen = new LinearLayout(this);
+        screen.setOrientation(upright ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        screen.addView(topScreen(this), upright ? new LinearLayout.LayoutParams(-1, 0, 1f) : new LinearLayout.LayoutParams(0, -1, 1.35f));
+        View grid = gridScreen(this);
+        screen.addView(grid, upright ? new LinearLayout.LayoutParams(-1, 0, 1f) : new LinearLayout.LayoutParams(0, -1, 1f));
+        return screen;
     }
 
+    /** The time and the battery's charge, in the top view's strip. */
     private void showStatus() {
-        if (statusName != null) statusName.setText(EmblemGames.ALL[game].name);
         String time = DateFormat.getTimeFormat(this).format(new Date()).replace(' ', '\u202F');
-        Intent battery = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-        int level = battery == null ? -1 : battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
-        int scale = battery == null ? -1 : battery.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
-        String text = level >= 0 && scale > 0 ? time + "    " + Math.round(100f * level / scale) + "%" : time;
-        if (statusClock != null) statusClock.setText(text);
+        String text = batteryPercent >= 0 ? time + "    " + batteryPercent + "%" : time;
         if (showcase != null) showcase.status(text);
     }
 
-    /** The chosen game on both screens: its ground here, everything about it on the showcase. */
-    private void showGame() {
-        EmblemGames.Entry entry = EmblemGames.ALL[game];
-        String id = game < ids.size() ? ids.get(game) : null;
-        Bitmap backdrop = id == null ? null : backdrops.get(id);
-        ground.set(backdrop);
-        secondGround.set(backdrop);
-        if (showcase != null) {
-            Map<String, String> info = id == null ? null : details.get(id);
-            GameStorage.Place place = id == null ? null : GameStorage.place(this, id);
-            String where = place == null ? null : place == GameStorage.Place.INTERNAL ? Showcase.INTERNAL
-                    : place == GameStorage.Place.CARD ? "On microSD card" : "microSD card not in";
-            File version = id == null ? null : EmblemGames.version(this, id);
-            showcase.show(new Showcase.Shown(entry, id, backdrop, id == null ? null : logos.get(id),
-                    info == null ? null : info.get("name"), info == null ? null : info.get("publisher"),
-                    info == null ? null : info.get("product"), where, id != null && EmblemGames.launchFailed(this, id),
-                    id != null && GameSettings.hasTextures(version, id), id != null && GameSettings.hasMovies(version, id)));
+    /** The size of a game's HOME Menu icon: a picture this small is pixel art, a banner is larger. */
+    private static final int SMDH_ICON_PX = 48;
+
+    private PickerLayout.Entry chosenFolder() {
+        return inside == null && !lifting && layout != null ? layout.folderOf(installedId(game)) : null;
+    }
+
+    private void refreshGrid() {
+        fillGrid();
+        showGame();
+    }
+
+    private void restoreLift() {
+        if (lifting) inside = layout.folderOf(installedId(game));
+        lifting = false;
+    }
+
+    private void suspendNaming() {
+        if (naming == null) return;
+        if (naming.isShowing()) nameDraft = nameField.getText().toString();
+        else editingFolder = null;
+        naming.dismiss();
+        naming = null;
+        nameField = null;
+    }
+
+    private void nameFolder(PickerLayout.Entry folder) {
+        // The grid may be in a non-focusable Presentation. Give the IME its own window on that display.
+        Context c = grid.getContext();
+        EditText field = new EditText(c);
+        field.setSingleLine();
+        field.setTextColor(look.ink);
+        field.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
+        field.setFilters(new android.text.InputFilter[]{(src, start, end, dest, from, to) -> {
+            int room = PickerLayout.MAX_NAME_LENGTH - Character.codePointCount(dest, 0, from)
+                    - Character.codePointCount(dest, to, dest.length());
+            if (Character.codePointCount(src, start, end) <= room) return null;
+            return src.subSequence(start, Character.offsetByCodePoints(src, start, Math.max(0, room)));
+        }});
+        boolean restoring = editingFolder == folder && nameDraft != null;
+        field.setText(restoring ? nameDraft : folder.name());
+        FrameLayout inset = new FrameLayout(c);
+        inset.setPadding(dp(c, 20), 0, dp(c, 20), 0); // the field in line with the title and buttons
+        inset.addView(field);
+        AlertDialog dialog = Palette.question(c, false).setTitle("Folder name").setView(inset)
+                .setPositiveButton("OK", (d, w) -> {
+                    if (layout.rename(folder, field.getText().toString())) {
+                        PickerLayout.save(this, layout);
+                        refreshGrid();
+                    }
+                }).setNegativeButton("Cancel", null).create();
+        Window editor = dialog.getWindow();
+        editor.setType(WindowManager.LayoutParams.TYPE_APPLICATION_ATTACHED_DIALOG);
+        WindowManager.LayoutParams params = editor.getAttributes();
+        params.token = grid.getWindowToken();
+        editor.setAttributes(params);
+        editor.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
+                | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        field.setOnEditorActionListener((v, action, event) -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick());
+        // Pad keys are forwarded by the activity and never take this window out of touch mode, so its
+        // buttons cannot be focused: A and B act on the dialog itself. The press that opened it may still
+        // be held, so a release only counts after its own press was seen here.
+        boolean[] pressedHere = new boolean[1];
+        dialog.setOnKeyListener((d, code, e) -> {
+            if (code != KeyEvent.KEYCODE_BUTTON_A && code != KeyEvent.KEYCODE_BUTTON_B) return false;
+            if (e.getAction() == KeyEvent.ACTION_DOWN) pressedHere[0] = true;
+            else if (pressedHere[0] && e.getAction() == KeyEvent.ACTION_UP && !e.isCanceled()) {
+                if (code == KeyEvent.KEYCODE_BUTTON_B) d.cancel();
+                else dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            }
+            return true;
+        });
+        GameGrid host = grid;
+        dialog.setOnDismissListener(d -> {
+            if (naming == dialog) {
+                naming = null;
+                nameField = null;
+                editingFolder = null;
+                nameDraft = null;
+            }
+            if (host == grid) host.naming(false);
+        });
+        try {
+            dialog.show();
+            naming = dialog;
+            editingFolder = folder;
+            nameField = field;
+            host.naming(true);
+            field.requestFocus();
+            if (restoring) field.setSelection(field.length());
+            else field.selectAll();
+        } catch (WindowManager.InvalidDisplayException | WindowManager.BadTokenException e) {
+            // A display can disappear between the drop and its dialog. The default name is already saved.
+            Log.w(TAG, "Could not show folder name", e);
         }
-        showStatus();
+    }
+
+    private void dropCart(int position, int target) {
+        String id = installedId(game);
+        boolean changed, created = false;
+        if (inside != null) changed = layout.moveInto(id, inside, position);
+        else if (target >= 0) {
+            String other = installedId(tiles.get(target));
+            PickerLayout.Entry folder = layout.folderOf(other);
+            if (folder == null) created = changed = layout.makeFolder(id, other, null);
+            else changed = layout.moveInto(id, folder, folder.games().size());
+        } else if (lifting) changed = layout.moveOut(id, position);
+        else changed = layout.move(layout.entries().get(tiles.indexOf(game)), position);
+        lifting = false;
+        if (changed) PickerLayout.save(this, layout);
+        refreshGrid();
+        if (created) nameFolder(chosenFolder());
+    }
+
+    private void fillGrid() {
+        if (grid == null) return;
+        if (layout.reconcile(ids)) PickerLayout.save(this, layout);
+        if (inside != null && !layout.entries().contains(inside)) inside = null;
+        String current = installedId(game);
+        if (playWhenShown != null) inside = layout.folderOf(playWhenShown);
+        if (inside != null && !inside.games().contains(current)) game = ids.indexOf(inside.games().get(0));
+        tiles.clear();
+        List<GameGrid.Item> items = new ArrayList<>();
+        Set<String> usedCards = new HashSet<>();
+        Map<String, GameGrid.Item> games = new HashMap<>();
+        for (int i = 0; i < ids.size(); i++) {
+            String id = ids.get(i);
+            if (id == null) continue;
+            // The stage already has the sticker. Only the flat grid needs a separate picture.
+            if (!grid.hasCarts() && !tileArt.containsKey(id) && CartArt.extracted(this, id)) {
+                Bitmap banner = CartArt.banner(this, id);
+                Bitmap picture = banner != null ? banner : CartArt.icon(this, id);
+                if (picture != null) tileArt.put(id, picture);
+            }
+            Bitmap art = grid.hasCarts() ? null : tileArt.get(id);
+            CartStage.Card cart = grid.hasCarts() ? card(i, grid.labelAspect()) : null;
+            if (cart != null) usedCards.add(cart.key);
+            games.put(id, new GameGrid.Item(EmblemGames.ALL[i].name, cart, art, art != null && art.getWidth() <= SMDH_ICON_PX));
+        }
+        CartStage.Card addCart = grid.hasCarts() ? card(ADD_TILE, grid.labelAspect()) : null;
+        if (addCart != null) usedCards.add(addCart.key);
+        if (inside != null) {
+            for (String id : inside.games()) {
+                tiles.add(ids.indexOf(id));
+                items.add(games.get(id));
+            }
+        } else {
+            for (PickerLayout.Entry entry : layout.entries()) {
+                if (!entry.isFolder()) {
+                    tiles.add(ids.indexOf(entry.id));
+                    items.add(games.get(entry.id));
+                    continue;
+                }
+                // Preview the lift beside its source. B can still return it without touching the save.
+                boolean source = lifting && entry.games().contains(current);
+                List<String> members = new ArrayList<>(entry.games());
+                if (source) members.remove(current);
+                if (!members.isEmpty()) {
+                    tiles.add(members.contains(current) ? game : ids.indexOf(members.get(0)));
+                    List<GameGrid.Item> preview = new ArrayList<>();
+                    for (String id : members) {
+                        preview.add(games.get(id));
+                        if (preview.size() == GameGrid.FOLDER_CARTS) break;
+                    }
+                    items.add(new GameGrid.Item(entry.name(), preview));
+                }
+                if (source) {
+                    tiles.add(game);
+                    items.add(games.get(current));
+                }
+            }
+            items.add(new GameGrid.Item("Add a game", addCart, null, false));
+            tiles.add(ADD_TILE);
+        }
+        if (!tiles.contains(game)) {
+            if (window != PickerWindow.SETTINGS) closeWindow();
+            game = tiles.get(0);
+        }
+        if (window == PickerWindow.FOLDER && chosenFolder() == null) closeWindow();
+        boolean replacing = cards.size() > usedCards.size();
+        // The GL thread can still hold its old slots until it pauses and the new cards are published.
+        if (replacing) grid.pause();
+        grid.setItems(items, tiles.indexOf(game), inside == null ? null : inside.name(), lifting);
+        if (replacing) {
+            cards.values().removeIf(card -> {
+                if (usedCards.contains(card.key)) return false;
+                recycleCard(card);
+                return true;
+            });
+            if (resumed && grid.isAttachedToWindow()) grid.resume();
+        }
+    }
+
+    private String installedId(int index) { return index >= 0 && index < ids.size() ? ids.get(index) : null; }
+
+    /** The chosen tile in both panes. */
+    private void showGame() {
+        if (showcase == null) return;
+        PickerLayout.Entry folder = chosenFolder();
+        if (folder != null) {
+            List<String> names = new ArrayList<>();
+            for (String member : folder.games()) names.add(name(member));
+            showcase.showFolder(folder.name(), android.text.TextUtils.join("\n", names));
+            return;
+        }
+        String id = installedId(game);
+        if (id == null) {
+            showcase.showAdd();
+            return;
+        }
+        EmblemGames.Entry entry = EmblemGames.ALL[game];
+        Bitmap logo = logos.get(id);
+        Map<String, String> info = details.get(id);
+        GameStorage.Place place = GameStorage.place(this, id);
+        String where = place == GameStorage.Place.INTERNAL ? Showcase.INTERNAL
+                : place == GameStorage.Place.CARD ? "On microSD card" : "microSD card not in";
+        File version = EmblemGames.version(this, id);
+        boolean dlc = version != null && new File(version, GameImport.DLC_PATH).isFile();
+        // A flat HOME Menu banner can be a texture sheet; the wordmark is the fallback.
+        File model = CartArt.extracted(this, id) ? CartArt.model(this, id) : null;
+        showcase.show(new Showcase.Shown(entry, id, logo, model,
+                info == null ? null : info.get("name"), info == null ? null : info.get("publisher"),
+                info == null ? null : info.get("product"), where, versionOf(id),
+                EmblemGames.launchFailed(this, id), dlc, Compat.rating(this, entry.id), badges(entry, id, version)));
+    }
+
+    /** Each set-up game's version label (ExaltSetup.versionLabel), read once on a worker; "" when it can't be read. */
+    private final Map<String, String> versions = new HashMap<>();
+
+    /** The game's version label, null until read (reading it starts here, and shows the game again when done). */
+    private String versionOf(String id) {
+        if (versions.containsKey(id)) { String label = versions.get(id); return label == null || label.isEmpty() ? null : label; }
+        versions.put(id, null); // being read
+        Context app = getApplicationContext();
+        new Thread(() -> {
+            String label;
+            try { label = ExaltSetup.versionLabel(app, id); }
+            catch (Exception e) { Log.w(TAG, "Version of " + id, e); label = null; }
+            String read = label == null ? "" : label;
+            handler.post(() -> {
+                versions.put(id, read);
+                if (resumed && !starting && !isDestroyed() && !isFinishing() && id.equals(installedId(game))) showGame();
+            });
+        }, "emblem-version").start();
+        return null;
     }
 
     /**
-     * The pane beside the carts: a strip with the chosen game in the middle and its neighbours beside it (left and
-     * right change the game, and the carts and the showcase follow), then what can be done with the chosen game, then
-     * the auto-start option. Up and down move along those lines.
+     * What EmblemDS adds to a game that it has, each with whether it is on: 16:9, faster combat, No glow, HD textures
+     * (any game takes a pack), HD movies.
      */
-    private View listScreen(Context context) {
-        FrameLayout screen = new FrameLayout(context);
-        screen.setBackground(Glass.panel(context));
-        listColumn = new LinearLayout(context);
-        listColumn.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(context, 20);
-        listColumn.setPadding(pad, pad, pad, pad);
-        listColumn.setClipToPadding(false);
-        ScrollView scroll = new ScrollView(context);
-        scroll.setVerticalScrollBarEnabled(false);
-        scroll.addView(listColumn);
-        screen.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
-        fillList();
-        return screen;
+    private List<Showcase.Badge> badges(EmblemGames.Entry entry, String id, File version) {
+        List<Showcase.Badge> out = new ArrayList<>();
+        GameSettings s = GameSettings.load(this, id);
+        if (entry.wide != null) out.add(new Showcase.Badge("16:9", "picker/icon_widescreen.png", Exalt.wide(s, entry)));
+        if (entry.combat.length > 0) out.add(new Showcase.Badge("60 fps combat", "picker/icon_60fps.png", Exalt.combat(s, entry) > 0));
+        if (entry.noGlow) out.add(new Showcase.Badge("No glow", "picker/icon_no_outline.png", s.enhancements.contains("No glow")));
+        out.add(new Showcase.Badge("HD textures", "picker/icon_hd_textures.png", GameSettings.hasTextures(version, id) && s.textures));
+        if (entry.hdMovies) out.add(new Showcase.Badge("HD movies", "picker/icon_hd_movies.png", GameSettings.hasMovies(version, id)));
+        return out;
     }
 
-    private void fillList() {
+    /** The chosen game becomes index (in EmblemGames.ALL): its cart and the top view follow. */
+    private void chooseGame(int index, int direction) {
+        // a job of the windows is about the chosen game: it stays chosen until the job ends
+        if (inputLocked() || moving || menus.busy() || index == game) return;
+        // a window is about the game it was opened for
+        if (window != PickerWindow.NONE) closeWindow();
+        if (showcase != null) showcase.moved(direction);
+        game = index;
+        showGame();
+    }
+
+    // --- the windows over the top view: options (X), mods and textures (Y), adding a game ----------------
+
+    private void toggleWindow(PickerWindow which) {
+        if (inputLocked() || moving || !windowAvailable(which)) return;
+        if (window == which) back();
+        else openWindow(which);
+    }
+
+    /** X or Y, or a tap on its button: with no window open, the button on the top screen flashes twice, then its window opens. */
+    private void chooseWindow(PickerWindow requested) {
+        PickerWindow which = requested == PickerWindow.OPTIONS && chosenFolder() != null ? PickerWindow.FOLDER : requested;
+        if (window != PickerWindow.NONE || showcase == null) { toggleWindow(which); return; }
+        if (inputLocked() || moving || !windowAvailable(which)) return;
+        CursorFrame cursor = showcase.legendCursor();
+        cursor.point(showcase.windowButton(which == PickerWindow.MODS));
+        flashChoice(cursor, () -> toggleWindow(which));
+    }
+
+    private boolean windowAvailable(PickerWindow which) {
+        if (grid != null && grid.carrying()) return false;
+        if (which == PickerWindow.SETTINGS) return grid != null;
+        if (which == PickerWindow.FOLDER) return chosenFolder() != null;
+        if (chosenFolder() != null) return false;
+        return installedId(game) != null;
+    }
+
+    /** Opens a window for the current game, its first line pointed at. */
+    private void openWindow(PickerWindow which) {
+        if (inputLocked() || showcase == null || moving || !windowAvailable(which)) return;
+        closeWindow();
+        finishExits();
+        window = which;
+        bPressedHere = false;
+        selected = 0;
+        if (which == PickerWindow.SETTINGS) sound(MenuSounds.Sound.SETTINGS);
+        buildWindow();
+    }
+
+    private void buildWindow() {
+        PickerWindow which = window;
+        if (!windowAvailable(which)) { closeWindow(); return; }
+        Context c = which == PickerWindow.SETTINGS ? grid.getContext() : showcase.getContext();
+        Glass.Content box = new Glass.Content(c);
+        box.setBackground(Glass.pane(c, look, Glass.PANEL_RADIUS));
+        box.setPadding(dp(c, 18), dp(c, 14), dp(c, 18), dp(c, 12));
+        String title = which == PickerWindow.SETTINGS ? "3comp"
+                : which == PickerWindow.FOLDER ? chosenFolder().name()
+                : (which == PickerWindow.OPTIONS ? "Options" : "Mods / Textures") + "  ·  " + EmblemGames.shortName(EmblemGames.ALL[game]);
+        TextView heading = which == PickerWindow.SETTINGS ? Glass.brand(c, look) : Glass.label(c, look, title, 20, Glass.SEMIBOLD, look.ink);
+        heading.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        heading.setMaxLines(1);
+        heading.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        box.addView(heading);
+        windowCursor = new CursorFrame(c, look, Glass.ROW_RADIUS);
+        int room = dp(c, 8);
+        windowCursor.setPadding(room, room, room, room);
+        listColumn = new LinearLayout(c);
+        listColumn.setOrientation(LinearLayout.VERTICAL);
+        windowScroll = new ScrollView(c);
+        windowScroll.setFocusable(false); // as the top view's pane: the first D-pad press must reach the window
+        windowScroll.setVerticalScrollBarEnabled(false);
+        Glass.fadeEdges(windowScroll);
+        windowScroll.addView(listColumn);
+        windowCursor.addView(windowScroll, new FrameLayout.LayoutParams(-1, -1));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, 0, 1);
+        lp.topMargin = dp(c, 4);
+        box.addView(windowCursor, lp);
+        LinearLayout footer = new LinearLayout(c);
+        footer.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
+        footer.addView(Glass.label(c, look, "A  Choose", 13, Glass.MEDIUM, look.muted));
+        TextView close = Glass.label(c, look, "B  Close", 13, Glass.MEDIUM, look.ink);
+        close.setGravity(Gravity.CENTER);
+        close.setBackground(Glass.control(c, look, Glass.CHIP_RADIUS, false));
+        close.setMinHeight(dp(c, 48));
+        close.setPadding(dp(c, 12), 0, dp(c, 12), 0);
+        close.setOnClickListener(v -> back());
+        close.setFocusable(false);
+        footer.addView(close);
+        box.addView(footer, new LinearLayout.LayoutParams(-1, -2));
+        if (which == PickerWindow.SETTINGS) grid.showPage(box);
+        else showcase.openWindow(box);
+        Glass.open(box, which == PickerWindow.SETTINGS);
+        if (grid != null) grid.setActive(false);
+        fillWindow();
+    }
+
+    private void finishExits() {
+        if (showcase != null) showcase.finishExit();
+        if (grid != null) grid.finishExit();
+    }
+
+    private void closeWindow() {
+        if (window == PickerWindow.NONE) return;
+        window = PickerWindow.NONE;
+        windowValues.clear();
+        bPressedHere = false;
+        confirmMove = null; note = null;
+        rows.clear(); rowActions.clear();
+        volumeBar = null;
+        if (flashCursor == windowCursor) flashCursor = null;
+        listColumn = null; noteText = null; windowScroll = null; windowCursor = null;
+        menus.reset();
+        if (showcase != null) showcase.closeWindow();
+        if (grid != null) { grid.hidePage(); grid.setActive(true); }
+    }
+
+    /** The open window's lines as they are now, the pointed-at one kept. */
+    private void fillWindow() {
         rows.clear();
         rowActions.clear();
+        volumeRow = -1;
+        volumeBar = null;
         if (listColumn == null) return;
         Context context = listColumn.getContext();
         listColumn.removeAllViews();
-        listColumn.addView(strip(context));
-        String id = ids.get(game);
-        EmblemGames.Entry entry = EmblemGames.ALL[game];
-        noteText = Glass.text(context, "", 13, Glass.MUTED, false);
-        noteText.setPadding(dp(context, 4), dp(context, 12), dp(context, 4), dp(context, 2));
+        noteText = Glass.label(context, look, note == null ? "" : note, 13, Glass.REGULAR, look.muted);
+        noteText.setPadding(dp(context, 4), 0, dp(context, 4), dp(context, 4));
         listColumn.addView(noteText);
+        if (window == PickerWindow.FOLDER) {
+            PickerLayout.Entry folder = chosenFolder();
+            action(context, "Rename folder", () -> { closeWindow(); nameFolder(folder); });
+            action(context, "Remove folder (games stay)", () -> {
+                closeWindow();
+                game = ids.indexOf(folder.games().get(0));
+                if (layout.dissolve(folder)) PickerLayout.save(this, layout);
+                refreshGrid();
+            });
+        } else if (window == PickerWindow.OPTIONS) fillOptions(context);
+        else if (window == PickerWindow.MODS) fillMods(context);
+        else if (window == PickerWindow.SETTINGS) fillSettings(context);
+        if (noteText.getText().length() == 0) noteText.setVisibility(View.GONE);
+        showSelection();
+    }
+
+    /** The game's options: a move under way or to confirm, else what can be done with its files (the app's own are on the settings page). */
+    private void fillOptions(Context context) {
+        String id = installedId(game);
         if (moving) {
             noteText.setText(note);
             action(context, "Stop", () -> { GameStorage.stop = true; noteText.setText("Stopping…"); });
@@ -510,136 +1125,211 @@ public final class GamePicker extends Activity implements DisplayManager.Display
             action(context, "Cancel", () -> { confirmMove = null; note = null; refill(); });
             return;
         }
-        if (id == null) {
-            noteText.setText("Not set up yet. Setting it up takes about 5 to 15 minutes, from your own copy of the game.");
-            action(context, "Set up " + entry.name, () -> {
-                startActivity(new Intent(this, ExaltHome.class).putExtra(ExaltHome.EXTRA_ENTRY, game));
-                finish();
-            });
-        } else {
+        if (id != null && menus.fillOptions(lines(context), id)) return;
+        if (id != null) {
+            heading(context, "Storage and setup", "picker/icon_storage.png");
             GameStorage.Place place = GameStorage.place(this, id);
             boolean card = GameStorage.card(this) != null;
             // no caption for a game that is ready: only why Play is missing or what happened last time
             String text = ((place == GameStorage.Place.CARD_MISSING ? GameStorage.CARD_OUT + " " : "")
                     + (EmblemGames.setupUnfinished(this, id) ? "Setup didn't finish." : EmblemGames.launchFailed(this, id) ? "It stopped last time." : "")).trim();
-            String shown = note == null ? text : text.isEmpty() ? note : note + "\n" + text;
-            noteText.setText(shown);
-            if (shown.isEmpty()) noteText.setVisibility(View.GONE);
-            if (place != GameStorage.Place.CARD_MISSING) action(context, "Play", this::play);
-            action(context, "Add icon to launcher", () -> addToLauncher(id));
+            noteText.setText(note == null ? text : text.isEmpty() ? note : note + "\n" + text);
+            action(context, "Saves, setup and settings", () -> openPage(id));
             if (place == GameStorage.Place.INTERNAL && card) action(context, "Move to microSD card", () -> askMove(id, true));
             if (place == GameStorage.Place.CARD) action(context, "Move to Internal Storage", () -> askMove(id, false));
-            action(context, "Saves and setup", () -> openPage(id));
+            action(context, "Add icon to launcher", () -> showNote(HomeShortcut.add(this, id)));
         }
-        CheckBox auto = new CheckBox(context);
-        auto.setText("Automatically start the last game on boot");
-        auto.setTextColor(Glass.INK); auto.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        auto.setButtonTintList(ColorStateList.valueOf(Glass.GOLD));
-        auto.setChecked(EmblemGames.autoStart(this));
-        auto.setClickable(false); auto.setFocusable(false); // the line takes the tap and A
-        auto.setPadding(dp(context, 10), dp(context, 12), dp(context, 14), dp(context, 12));
-        auto.setBackground(Glass.row(context, true));
-        addRow(auto, 16, () -> {
-            EmblemGames.setAutoStart(this, !EmblemGames.autoStart(this));
-            auto.setChecked(EmblemGames.autoStart(this));
+    }
+
+    /** The EmblemDS settings page (the gear): what belongs to the app, not to a game. */
+    private void fillSettings(Context context) {
+        heading(context, "Picker", "picker/icon_grid.png");
+        Glass.Theme theme = Glass.theme(this);
+        setting(context, "Look", theme == Glass.Theme.SYSTEM ? "follow the system" : theme == Glass.Theme.DARK ? "dark" : "light", this::stepTheme);
+        setting(context, "Background animation", Ground.enabled(this) ? "On" : "Off", () -> {
+            Ground.setEnabled(this, !Ground.enabled(this));
+            fillWindow();
         });
-        TextView hint = Glass.text(context, "With one game set up, EmblemDS always starts it.   Left/right: game   A: choose   B: close",
-                12, Glass.MUTED, false);
-        hint.setPadding(dp(context, 4), dp(context, 14), 0, 0);
-        listColumn.addView(hint);
-        showSelection();
-    }
-
-    // --- the strip: which game is chosen ---------------------------------------------------------------
-
-    /** [ the game before | the chosen game, at half the width, its logo (its name without one) | the game after ], going round. */
-    private View strip(Context context) {
-        LinearLayout strip = new LinearLayout(context);
-        strip.setOrientation(LinearLayout.HORIZONTAL);
-        strip.setGravity(Gravity.CENTER_VERTICAL);
-        strip.setClipChildren(false); strip.setClipToPadding(false);
-        int count = EmblemGames.ALL.length;
-        int before = (game - 1 + count) % count, after = (game + 1) % count;
-        strip.addView(stripCell(context, before, false), new LinearLayout.LayoutParams(0, dp(context, 72), 1));
-        LinearLayout.LayoutParams middle = new LinearLayout.LayoutParams(0, dp(context, 72), 2);
-        middle.setMargins(dp(context, 8), dp(context, 6), dp(context, 8), dp(context, 6));
-        strip.addView(stripCell(context, game, true), middle);
-        strip.addView(stripCell(context, after, false), new LinearLayout.LayoutParams(0, dp(context, 72), 1));
-        return strip;
-    }
-
-    private View stripCell(Context context, int index, boolean chosen) {
-        EmblemGames.Entry entry = EmblemGames.ALL[index];
-        String id = ids.get(index);
-        LinearLayout cell = new LinearLayout(context);
-        cell.setOrientation(LinearLayout.VERTICAL);
-        cell.setGravity(Gravity.CENTER);
-        int pad = dp(context, 6);
-        cell.setPadding(pad, pad, pad, pad);
-        // gold glass for the chosen game, plain glass for its neighbours
-        Drawable back = Glass.row(context, id != null);
-        if (chosen) back.setState(new int[]{android.R.attr.state_activated});
-        cell.setBackground(chosen ? back.getCurrent() : back);
-        if (chosen) {
-            // the glow: a gold shadow round the chosen game
-            cell.setElevation(dp(context, 10));
-            cell.setOutlineAmbientShadowColor(Glass.GOLD);
-            cell.setOutlineSpotShadowColor(Glass.GOLD);
+        if (grid != null) setting(context, "Grid", grid.size() + "×" + grid.size(), () -> { grid.stepSize(); fillWindow(); });
+        setting(context, "Screens: swap top and bottom", screensSwapped() ? "On" : "Off", () -> {
+            Exalt.prefs(this).edit().putBoolean(SWAP_SCREENS_PREF, !screensSwapped()).apply();
+            if (!placeList()) fillWindow();
+        });
+        if (menuMusic != null) fillMusic(context);
+        if (ExaltUpdater.available(this)) {
+            heading(context, "Updates", "picker/icon_update.png");
+            action(context, "Check for updates", this::checkUpdate);
+            // the only notes on this page are the update's: they belong by its line, not at the top of a long list
+            listColumn.removeView(noteText);
+            noteText.setPadding(dp(context, 4), dp(context, 14), dp(context, 4), dp(context, 4)); // clear of the cursor's glow
+            listColumn.addView(noteText);
         }
-        ImageView picture = new ImageView(context);
-        // the logo from the game's title screen (Backdrop), else its banner's (CartArt)
-        Bitmap logo = !chosen || id == null ? null : logos.containsKey(id) ? logos.get(id) : CartArt.logo(context, id);
-        Bitmap icon = id == null ? null : CartArt.icon(context, id);
-        int size = dp(context, 32);
-        if (logo != null) {
-            // the logo names the game
-            picture.setImageBitmap(logo);
-            picture.setAdjustViewBounds(true);
-            cell.addView(picture, new LinearLayout.LayoutParams(-2, dp(context, 42)));
-        } else if (icon != null) {
-            picture.setImageBitmap(icon);
-            picture.getDrawable().setFilterBitmap(false);
-            cell.addView(picture, new LinearLayout.LayoutParams(size, size));
-        }
-        if (logo == null) {
-            TextView name = new TextView(context);
-            name.setText(chosen ? entry.name : EmblemGames.shortName(entry));
-            name.setTextColor(chosen ? Glass.INK : Glass.MUTED);
-            name.setTextSize(TypedValue.COMPLEX_UNIT_SP, chosen ? 14 : 12);
-            name.setTypeface(chosen ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-            name.setGravity(Gravity.CENTER);
-            name.setSingleLine(true); name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            cell.addView(name, new LinearLayout.LayoutParams(-2, -2));
-        }
-        cell.setAlpha(id != null ? (chosen ? 1f : 0.75f) : (chosen ? 0.8f : 0.45f));
-        if (!chosen) cell.setOnClickListener(v -> chooseGame(index));
-        return cell;
+        heading(context, "Starting", "picker/icon_options.png");
+        setting(context, "Automatically start the last game on boot", EmblemGames.autoStart(this) ? "On" : "Off", () -> {
+            EmblemGames.setAutoStart(this, !EmblemGames.autoStart(this));
+            fillWindow();
+        });
     }
 
-    /** The chosen game becomes index: the strip, its lines and the cart on the top screen follow. */
-    private void chooseGame(int index) {
-        if (moving || starting) return;
-        game = (index + EmblemGames.ALL.length) % EmblemGames.ALL.length;
-        confirmMove = null; note = null;
-        refill();
-        showGame();
+    /** The settings page's menu music: on or off, its volume (left and right move the slider), and which track. */
+    private void fillMusic(Context context) {
+        heading(context, "Menu music", null);
+        setting(context, "Music", MenuMusic.enabled(this) ? "On" : "Off", () -> {
+            MenuMusic.setEnabled(this, !MenuMusic.enabled(this));
+            menuMusic.refresh();
+            fillWindow();
+        });
+        volumeLine(context);
+        setting(context, "Track", MenuMusic.choiceName(MenuMusic.choice(this)), () -> {
+            MenuMusic.setChoice(this, MenuMusic.nextChoice(MenuMusic.choice(this)));
+            menuMusic.refresh();
+            fillWindow();
+        });
     }
 
-    // --- the chosen game's lines ------------------------------------------------------------------------
+    /** The volume slider's line: a drag or the D-pad changes the music at once and is kept. */
+    private void volumeLine(Context context) {
+        LinearLayout line = new LinearLayout(context);
+        line.setGravity(Gravity.CENTER_VERTICAL);
+        line.setPadding(dp(context, 14), dp(context, 10), dp(context, 14), dp(context, 10));
+        line.addView(Glass.label(context, look, "Volume", 16, Glass.MEDIUM, look.ink));
+        SeekBar bar = new SeekBar(context);
+        bar.setContentDescription("Menu music volume");
+        bar.setMax(100);
+        bar.setProgress(MenuMusic.volume(this));
+        bar.setFocusable(false); // the D-pad is read here, not by the view
+        ColorStateList accent = ColorStateList.valueOf(look.cursor);
+        bar.setProgressTintList(accent);
+        bar.setThumbTintList(accent);
+        bar.setProgressBackgroundTintList(ColorStateList.valueOf(look.faint));
+        LinearLayout.LayoutParams barParams = new LinearLayout.LayoutParams(0, -2, 1);
+        barParams.leftMargin = dp(context, 12);
+        barParams.rightMargin = dp(context, 8);
+        line.addView(bar, barParams);
+        TextView percent = Glass.label(context, look, bar.getProgress() + "%", 15, Glass.SEMIBOLD, look.cursor);
+        percent.setMinWidth(dp(context, 48));
+        percent.setGravity(Gravity.END);
+        line.addView(percent);
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar b, int value, boolean fromUser) {
+                percent.setText(value + "%");
+                MenuMusic.setVolume(GamePicker.this, value);
+                menuMusic.refresh();
+            }
+            @Override public void onStartTrackingTouch(SeekBar b) { selected = volumeRow; showSelection(); }
+            @Override public void onStopTrackingTouch(SeekBar b) { }
+        });
+        addRow(line, "Volume", () -> { });
+        volumeRow = rows.size() - 1;
+        volumeBar = bar;
+    }
+
+    /** The slider's line is the pointed-at one in the settings page. */
+    private boolean volumeOnRow() {
+        return window == PickerWindow.SETTINGS && volumeBar != null && selected == volumeRow;
+    }
+
+    /** Steps the saved theme and rebuilds the panes when the look changes. */
+    private void stepTheme() {
+        Glass.Theme[] all = Glass.Theme.values();
+        Glass.setTheme(this, all[(Glass.theme(this).ordinal() + 1) % all.length]);
+        if (Glass.look(this) == look || !placeList()) fillWindow();
+    }
+
+    /** The game's mods, its HD texture pack and (Fire Emblem) its HD movies (GameMenus). */
+    private void fillMods(Context context) {
+        String id = installedId(game);
+        if (id == null) { noteText.setText("Set the game up first: its mods and textures come after."); return; }
+        menus.fillMods(lines(context), id);
+    }
+
+    /** The window's lines as GameMenus writes them. */
+    private GameMenus.Lines lines(Context context) {
+        return new GameMenus.Lines() {
+            @Override public void heading(String text, String icon) { GamePicker.this.heading(context, text, icon); }
+            @Override public void action(String label, Runnable run) { GamePicker.this.action(context, label, run); }
+            @Override public void setting(String label, String state, Runnable run) { GamePicker.this.setting(context, label, state, run); }
+            @Override public void say(String text) {
+                TextView line = Glass.label(context, look, text, 13, Glass.REGULAR, look.muted);
+                // room below for the chosen row's glow, which reaches above the row
+                line.setPadding(dp(context, 4), dp(context, 6), dp(context, 4), dp(context, 6));
+                listColumn.addView(line);
+            }
+        };
+    }
+
+    /** A section's name in a window: not a line to choose. */
+    private void heading(Context context, String text, String icon) {
+        LinearLayout line = new LinearLayout(context);
+        line.setGravity(Gravity.CENTER_VERTICAL);
+        line.setPadding(dp(context, 4), dp(context, 16), dp(context, 4), 0);
+        Bitmap picture = icon == null ? null : Glass.icon(context, icon);
+        if (picture != null) {
+            android.widget.ImageView i = new android.widget.ImageView(context);
+            i.setImageBitmap(picture);
+            i.setColorFilter(look.muted, android.graphics.PorterDuff.Mode.SRC_IN);
+            LinearLayout.LayoutParams ip = new LinearLayout.LayoutParams(dp(context, 14), dp(context, 14));
+            ip.rightMargin = dp(context, 7);
+            line.addView(i, ip);
+        }
+        TextView title = Glass.label(context, look, text.toUpperCase(java.util.Locale.ROOT), 12, Glass.SEMIBOLD, look.muted);
+        title.setLetterSpacing(0.08f);
+        line.addView(title);
+        listColumn.addView(line);
+    }
+
+    /** A line with its state at the end (On, Off, a speed, a driver). */
+    private void setting(Context context, String label, String state, Runnable run) {
+        LinearLayout line = new LinearLayout(context);
+        line.setGravity(Gravity.CENTER_VERTICAL);
+        int pad = dp(context, 14);
+        line.setPadding(pad, pad, pad, pad);
+        line.addView(Glass.label(context, look, label, 16, Glass.MEDIUM, look.ink), new LinearLayout.LayoutParams(0, -2, 1));
+        String old = windowValues.put(label, state);
+        boolean changed = old != null && !old.equals(state);
+        if ("On".equals(state) || "Off".equals(state)) {
+            Glass.Toggle toggle = new Glass.Toggle(context, look, "On".equals(state));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(context, 42), dp(context, 24));
+            lp.leftMargin = dp(context, 8);
+            line.addView(toggle, lp);
+            toggle.describe(line, label, state);
+            addRow(line, label, run);
+            if (changed) toggle.travel();
+        } else {
+            TextView value = Glass.label(context, look, state, 15, Glass.SEMIBOLD, look.ink);
+            value.setPadding(dp(context, 6), 0, 0, 0);
+            value.setGravity(Gravity.END);
+            line.addView(value, new LinearLayout.LayoutParams(0, -2, 1));
+            addRow(line, label, run);
+            if (changed) Glass.pop(value);
+        }
+    }
+
+    /** Sets up a game from the player's own copy: whichever it is, the setup page finds out from the file. */
+    private void addGame() {
+        startActivity(new Intent(this, ExaltHome.class));
+        finish();
+    }
+
+    private void checkUpdate() {
+        UpdatePrompt.check(this, new UpdatePrompt.Window() {
+            @Override public void say(String message) { showNote(message); }
+            @Override public AlertDialog.Builder question() { return Palette.question(GamePicker.this, false); }
+            @Override public void show(AlertDialog dialog) { dialog.show(); }
+        });
+    }
 
     private void action(Context context, String label, Runnable run) {
-        TextView line = Glass.text(context, label, 16, Glass.INK, true);
-        int pad = dp(context, 13);
+        TextView line = Glass.label(context, look, label, 16, Glass.MEDIUM, look.ink);
+        int pad = dp(context, 14);
         line.setPadding(pad, pad, pad, pad);
-        line.setBackground(Glass.row(context, true));
-        addRow(line, 10, run);
+        addRow(line, label, run);
     }
 
-    /** Shows the lower screen again as it is now, its first line pointed at. */
+    /** Shows the window again as it is now, its first line pointed at. */
     private void refill() {
         selected = 0;
-        fillList();
-        showSelection();
+        fillWindow();
     }
 
     private void openPage(String id) {
@@ -649,28 +1339,37 @@ public final class GamePicker extends Activity implements DisplayManager.Display
 
     /** The move's question: how much it copies, the free space, and that a running game ends. */
     private void askMove(String id, boolean toCard) {
+        note = "Measuring the game's files…";
+        measureMove(id, toCard);
+        refill();
+    }
+
+    private void measureMove(String id, boolean toCard) {
         confirmMove = toCard;
         moveReady = false;
-        note = "Measuring the game's files…";
-        refill();
-        int asked = game;
+        int request = ++moveRequest;
         Context app = getApplicationContext();
         new Thread(() -> {
             String text;
-            boolean[] warned = {false};
+            boolean ready = false, warned = false;
             try {
                 long size = GameStorage.size(app, id);
                 long free = toCard ? GameStorage.cardFree(app) : GameStorage.internalFree(app);
                 text = String.format(java.util.Locale.ROOT, "Moves %.1f GB of the game's files (the game file, DLC, textures, HD movies and mods) to %s, which has %.1f GB free. "
                         + "Its code and saves stay on internal storage.", size / 1e9, toCard ? "the microSD card" : "internal storage", free / 1e9);
                 String running = runningGame(app);
-                warned[0] = id.equals(running);
-                if (warned[0]) text += "\n\n" + name(id) + " is running: moving its files ends it. Unsaved progress will be lost; in-game saves and save states are kept.";
-            } catch (Exception e) { text = e.getMessage(); }
+                warned = id.equals(running);
+                if (warned) text += "\n\n" + name(id) + " is running: moving its files ends it. Unsaved progress will be lost; in-game saves and save states are kept.";
+                ready = true;
+            } catch (Exception e) {
+                Log.w(TAG, "Measuring the files of " + id, e);
+                text = e.getMessage() == null ? e.toString() : e.getMessage();
+            }
             String measured = text;
+            boolean canMove = ready, warnedRunning = warned;
             handler.post(() -> {
-                if (isDestroyed() || game != asked || confirmMove == null || moving) return;
-                moveReady = true; moveWarnedRunning = warned[0];
+                if (isDestroyed() || isFinishing() || request != moveRequest || confirmMove == null || !id.equals(installedId(game))) return;
+                moveReady = canMove; moveWarnedRunning = warnedRunning;
                 note = measured;
                 if (noteText != null) noteText.setText(measured);
             });
@@ -708,101 +1407,133 @@ public final class GamePicker extends Activity implements DisplayManager.Display
                 if (isDestroyed()) return;
                 note = result;
                 refill();
+                showGame();
             });
         }, "emblem-move").start();
     }
 
-    // --- an icon on the home screen that starts one game ---------------------------------------------
-
-    /**
-     * Asks the launcher to pin an icon that starts the game straight away (EXTRA_LAUNCH), with the game's own HOME
-     * Menu icon from the player's file and its name. The launcher shows its own confirmation.
-     */
-    private void addToLauncher(String id) {
-        android.content.pm.ShortcutManager shortcuts = getSystemService(android.content.pm.ShortcutManager.class);
-        if (shortcuts == null || !shortcuts.isRequestPinShortcutSupported()) {
-            showNote("This device's launcher can't add icons for apps.");
-            return;
-        }
-        EmblemGames.Entry entry = EmblemGames.entry(id);
-        Bitmap icon = CartArt.icon(this, id);
-        android.graphics.drawable.Icon picture = icon != null
-                ? android.graphics.drawable.Icon.createWithBitmap(Bitmap.createScaledBitmap(icon, 192, 192, true))
-                : android.graphics.drawable.Icon.createWithResource(this, getApplicationInfo().icon);
-        Intent launch = new Intent(Intent.ACTION_MAIN).setClass(this, GamePicker.class).putExtra(EXTRA_LAUNCH, id)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        android.content.pm.ShortcutInfo info = new android.content.pm.ShortcutInfo.Builder(this, "game-" + id)
-                .setShortLabel(entry.name).setLongLabel(entry.name).setIcon(picture).setIntent(launch).build();
-        try {
-            // an icon added before keeps its place; its picture and name are brought up to date
-            for (android.content.pm.ShortcutInfo pinned : shortcuts.getPinnedShortcuts())
-                if (pinned.getId().equals(info.getId())) { shortcuts.updateShortcuts(java.util.Collections.singletonList(info)); showNote(entry.name + " already has an icon on the home screen."); return; }
-            if (!shortcuts.requestPinShortcut(info, null)) showNote("The launcher didn't take the icon.");
-        } catch (IllegalStateException | IllegalArgumentException e) {
-            Log.w(TAG, "Pinning a shortcut for " + id, e);
-            showNote("The launcher didn't take the icon: " + e.getMessage());
-        }
-    }
-
+    /** What an action said: in the open window's note, else (no window open) for a moment over the picker. */
     private void showNote(String text) {
+        TextView line = noteText;
+        if (line == null) { android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_LONG).show(); return; }
         note = text;
-        if (noteText != null) { noteText.setText(text); noteText.setVisibility(View.VISIBLE); }
+        line.setText(text);
+        line.setVisibility(View.VISIBLE);
+        // once laid out: the list may be scrolled away from it
+        line.post(() -> line.requestRectangleOnScreen(new Rect(0, 0, line.getWidth(), line.getHeight()), false));
     }
 
-    private void addRow(View view, int gapDp, Runnable run) {
+    private void addRow(View view, String label, Runnable run) {
+        view.setBackground(Glass.row(view.getContext(), look));
+        view.setMinimumHeight(dp(view.getContext(), 48));
+        view.setTag(label);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
-        params.topMargin = dp(view.getContext(), gapDp);
+        params.topMargin = dp(view.getContext(), 10);
         listColumn.addView(view, params);
         int index = rows.size();
-        view.setOnClickListener(v -> { selected = index; showSelection(); activate(); });
+        view.setOnClickListener(v -> {
+            if (inputLocked() || index >= rows.size() || rows.get(index) != v) return;
+            selected = index;
+            showSelection();
+            activate();
+        });
         rows.add(view);
         rowActions.add(run);
     }
 
     private void showSelection() {
-        if (cartStage != null) cartStage.choose(game);
-        showStatus();
-        if (rows.isEmpty()) return;
+        if (windowCursor == null) return;
+        if (rows.isEmpty()) { windowCursor.point(null); return; }
         selected = Math.max(0, Math.min(selected, rows.size() - 1));
-        for (int i = 0; i < rows.size(); i++) rows.get(i).setActivated(i == selected);
         View row = rows.get(selected);
-        row.post(() -> row.requestRectangleOnScreen(new Rect(0, 0, row.getWidth(), row.getHeight()), false));
+        windowCursor.point(row);
+        row.post(() -> {
+            if (windowCursor != null && windowCursor.target() == row)
+                row.requestRectangleOnScreen(new Rect(0, 0, row.getWidth(), row.getHeight()), false);
+        });
     }
 
     // --- choosing ---------------------------------------------------------------------------------
 
-    @Override public void onWindowFocusChanged(boolean hasFocus) {
-        super.onWindowFocusChanged(hasFocus);
-        if (!hasFocus) bPressedHere = false;
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        menus.result(request, result, data);
     }
 
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) playShortcut();
+        else {
+            if (grid != null) grid.releaseA(true);
+            bPressedHere = false;
+            stickScroll = 0f;
+            handler.removeCallbacks(scrollStep);
+        }
+    }
+
+    /**
+     * The controller: the D-pad (and the left stick, which Android turns into D-pad keys) moves the grid's cursor, or
+     * the open window's. L and R turn pages. Hold A to lift a cart, or use START to arrange with short presses.
+     * X opens options for a game or folder and Y opens the
+     * mods window; L3 or Select opens or closes the EmblemDS settings page; B closes a window, else the picker.
+     */
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        if (naming != null && naming.isShowing()) return naming.dispatchKeyEvent(event);
         int code = event.getKeyCode();
         boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+        boolean first = down && event.getRepeatCount() == 0;
+        boolean inWindow = window != PickerWindow.NONE;
+        boolean locked = inputLocked();
         switch (code) {
             case KeyEvent.KEYCODE_DPAD_LEFT: case KeyEvent.KEYCODE_DPAD_RIGHT:
-            case KeyEvent.KEYCODE_BUTTON_L1: case KeyEvent.KEYCODE_BUTTON_R1:
-                // the game: the strip on the lower screen and the carts on the top one
-                if (down) chooseGame(game + (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_BUTTON_L1 ? -1 : 1));
+                if (!down || locked) return true;
+                int dx = code == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : 1;
+                if (!inWindow) { if (grid != null) grid.move(dx, 0, first); }
+                else if (volumeOnRow()) volumeBar.setProgress(volumeBar.getProgress() + dx * MenuMusic.VOLUME_STEP_PERCENT);
                 return true;
             case KeyEvent.KEYCODE_DPAD_UP: case KeyEvent.KEYCODE_DPAD_DOWN:
-                if (down && !rows.isEmpty()) {
-                    selected = (selected + (code == KeyEvent.KEYCODE_DPAD_UP ? -1 : 1) + rows.size()) % rows.size();
-                    showSelection();
-                }
+                if (!down || locked) return true;
+                int dy = code == KeyEvent.KEYCODE_DPAD_UP ? -1 : 1;
+                if (inWindow) {
+                    if (!rows.isEmpty()) {
+                        int from = selected;
+                        selected = (selected + dy + rows.size()) % rows.size();
+                        showSelection();
+                        if (selected != from) sound(MenuSounds.Sound.HOVER);
+                    }
+                } else if (grid != null) grid.move(0, dy, first);
+                return true;
+            case KeyEvent.KEYCODE_BUTTON_L1: case KeyEvent.KEYCODE_BUTTON_R1:
+                if (down && !locked && !inWindow && grid != null) grid.turnPage(code == KeyEvent.KEYCODE_BUTTON_L1 ? -1 : 1);
                 return true;
             case KeyEvent.KEYCODE_BUTTON_A: case KeyEvent.KEYCODE_DPAD_CENTER: case KeyEvent.KEYCODE_ENTER:
-                if (down && event.getRepeatCount() == 0) activate();
+                if (first && !locked) {
+                    if (inWindow) activate();
+                    else if (grid != null) grid.pressA();
+                    else play();
+                } else if (!down && grid != null) grid.releaseA(locked || inWindow || event.isCanceled());
                 return true;
-            case KeyEvent.KEYCODE_BUTTON_B:
-                // a release acts only on a press that began in this window (not on one held across a window change)
-                if (down && event.getRepeatCount() == 0) bPressedHere = true;
+            case KeyEvent.KEYCODE_BUTTON_START:
+                if (first && !locked && !inWindow && grid != null) grid.toggleArrange();
+                return true;
+            case KeyEvent.KEYCODE_BUTTON_X:
+                if (grid != null && grid.carrying()) {
+                    if (first && !locked) grid.acceptOffer();
+                } else if (first) chooseWindow(PickerWindow.OPTIONS);
+                return true;
+            case KeyEvent.KEYCODE_BUTTON_Y:
+                if (first) chooseWindow(PickerWindow.MODS);
+                return true;
+            case KeyEvent.KEYCODE_BUTTON_THUMBL: case KeyEvent.KEYCODE_BUTTON_SELECT:
+                if (first) toggleWindow(PickerWindow.SETTINGS);
+                return true;
+            case KeyEvent.KEYCODE_BUTTON_B: case KeyEvent.KEYCODE_BACK:
+                // A release only acts on a press that began in this window.
+                if (first) bPressedHere = !locked;
                 else if (!down) {
                     boolean pressed = bPressedHere; bPressedHere = false;
-                    if (!pressed || event.isCanceled()) return true;
-                    if (confirmMove != null) { confirmMove = null; note = null; refill(); }
-                    else if (!moving) finish();
+                    if (pressed && !event.isCanceled()) back();
                 }
                 return true;
             default:
@@ -810,17 +1541,78 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         }
     }
 
-    /** A or a tap: the pointed-at line. */
+    @Override public void onBackPressed() { back(); }
+
+    private void back() {
+        if (inputLocked() || moving) return;
+        sound(MenuSounds.Sound.BACK);
+        if (confirmMove != null) { confirmMove = null; note = null; refill(); }
+        else if (window != PickerWindow.NONE) {
+            if (!menus.back()) closeWindow();
+        } else if (!menus.busy() && (grid == null || !grid.back())) finish();
+    }
+
+    private boolean inputLocked() {
+        return (grid != null && grid.zooming()) || naming != null || !resumed || starting || waitingForLaunchConsent || splash != null || flashCursor != null || isFinishing() || isDestroyed();
+    }
+
+    /** The right stick scrolls the open window or info pane, repeating while it is held over. */
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if ((event.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK && event.getAction() == MotionEvent.ACTION_MOVE) {
+            float rz = event.getAxisValue(MotionEvent.AXIS_RZ);
+            float push = Math.abs(rz) < STICK_DEAD_ZONE ? 0f : rz;
+            boolean held = stickScroll != 0f;
+            stickScroll = push;
+            if (push == 0f) handler.removeCallbacks(scrollStep);
+            else if (!held) handler.post(scrollStep);
+        }
+        // the left stick and the hat go on: Android turns them into D-pad keys
+        return super.dispatchGenericMotionEvent(event);
+    }
+
+    /** A or a tap on a window's line: the cursor flashes, then the line does what it does. */
     private void activate() {
-        if (starting || selected < 0 || selected >= rowActions.size()) return;
-        rowActions.get(selected).run();
+        if (selected < 0 || selected >= rowActions.size() || windowCursor == null || volumeOnRow()) return;
+        int row = selected;
+        Object label = rows.get(row).getTag();
+        flashChoice(windowCursor, () -> {
+            if (row == selected && row < rows.size() && label.equals(rows.get(row).getTag())) rowActions.get(row).run();
+        });
+    }
+
+    private void flashChoice(CursorFrame cursor, Runnable action) {
+        if (inputLocked()) return;
+        sound(MenuSounds.Sound.CLICK);
+        PickerWindow opened = window;
+        int chosen = game;
+        String title = installedId(chosen);
+        bPressedHere = false;
+        flashCursor = cursor;
+        cursor.flash(() -> {
+            if (flashCursor != cursor) return;
+            flashCursor = null;
+            if (inputLocked() || window != opened || game != chosen
+                    || (opened != PickerWindow.NONE && windowCursor != cursor)
+                    || !java.util.Objects.equals(title, installedId(game))) return;
+            action.run();
+        });
+    }
+
+    /** The splash and the consent dialog can both outlast onResume. */
+    private void playShortcut() {
+        if (playWhenShown == null || inputLocked() || !hasWindowFocus()) return;
+        String id = playWhenShown;
+        playWhenShown = null;
+        if (window == PickerWindow.NONE && id.equals(installedId(game))) play();
     }
 
     /** Play: the chosen game starts (after the switch warning when another game still runs). */
     private void play() {
-        String id = ids.get(game);
-        if (id == null || starting || moving) return;
-        if (GameStorage.place(this, id) == GameStorage.Place.CARD_MISSING) { refill(); return; }
+        String id = installedId(game);
+        if (id == null || inputLocked() || moving) return;
+        if (menus.busy()) { showNote("Wait for the import or restore to finish."); return; }
+        if (GameStorage.place(this, id) == GameStorage.Place.CARD_MISSING) { showNote(GameStorage.CARD_OUT); return; }
         if (EmblemGames.launchFailed(this, id) || EmblemGames.setupUnfinished(this, id)) { openPage(id); return; }
         String running = runningGame(this);
         if (running != null && !running.equals(id)) { confirmSwitch(this, running, () -> start(id)); return; }
@@ -829,61 +1621,165 @@ public final class GamePicker extends Activity implements DisplayManager.Display
 
     /** The one warning before a game's process ending (to start another game) throws away its unsaved progress. */
     static void confirmSwitch(Context context, String running, Runnable proceed) {
-        new AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Switch games?")
+        AlertDialog dialog = Palette.question(context, true).setTitle("Switch games?")
                 .setMessage(name(running) + " is still running. Unsaved progress in it will be lost; in-game saves and save states are kept.")
                 .setPositiveButton("Switch", (d, w) -> proceed.run())
                 .setNegativeButton("Cancel", null).show();
+        Palette.confirmKeys(dialog);
     }
 
     /**
-     * The game starts loading at once: its own process ended first if it runs another game, the files checked, then
-     * the game's process started with its code loaded (GameWarmup), all while the cart turns and drops out of sight.
+     * Check the game's code, switch processes if needed, and get the game's files ready while the cart drops out
+     * of sight. Warm the game's process once its files are ready.
      * The game opens once both are done.
      */
     private void start(String id) {
+        if (inputLocked() || moving || menus.busy() || !id.equals(installedId(game))) return;
         starting = true;
+        syncPlayback();
         EmblemGames.setCurrent(this, id);
         Intent[] prepared = {null};
         boolean[] cartGone = {false}, opened = {false};
         Runnable openWhenReady = () -> {
-            if (opened[0] || prepared[0] == null || !cartGone[0]) return;
+            if (isFinishing() || isDestroyed() || opened[0] || prepared[0] == null || !cartGone[0]) return;
             opened[0] = true;
-            try { open(prepared[0]); }
-            catch (RuntimeException e) { Log.w(TAG, "Starting " + id, e); startFailed(id); }
+            open(prepared[0], id, false);
         };
         Runnable gone = () -> { cartGone[0] = true; openWhenReady.run(); };
         Context app = getApplicationContext();
         new Thread(() -> {
-            try { endOtherGame(app, id); }
+            // code that no longer matches the app: the game's page offers the update, and another game stays open
+            try { GameLaunch.checkCode(app, id); }
+            catch (java.io.IOException e) {
+                Log.w(TAG, "Checking the code of " + id, e);
+                handler.post(() -> { opened[0] = true; startFailed(id, e.getMessage(), false); });
+                return;
+            }
+            boolean fresh;
+            try { fresh = endOtherGame(app, id); }
             catch (java.io.IOException e) {
                 Log.w(TAG, "Ending the game's process to start " + id, e);
-                handler.post(() -> { opened[0] = true; starting = false; if (cartStage != null) cartStage.unseat(); showNote(e.getMessage()); });
+                handler.post(() -> {
+                    opened[0] = true;
+                    if (isFinishing() || isDestroyed()) return;
+                    starting = false;
+                    syncPlayback();
+                    comeBack();
+                    placeList();
+                    showStartNote(e.getMessage());
+                });
                 return;
             }
             Intent intent;
             try { intent = prepare(app, id); }
             catch (Exception e) {
                 Log.w(TAG, "Preparing " + id + " to start", e);
-                handler.post(() -> { opened[0] = true; startFailed(id); });
+                handler.post(() -> { opened[0] = true; startFailed(id, e.getMessage(), false); });
                 return;
             }
+            if (fresh) intent.addFlags(GameLaunch.FRESH_TASK);
             // after endOtherGame, which would end a warmed process that holds no game yet
             GameWarmup.start(app);
             handler.post(() -> { prepared[0] = intent; openWhenReady.run(); });
         }, "emblem-start").start();
-        if (cartStage != null) cartStage.seat(gone);
-        handler.postDelayed(gone, SEAT_TIMEOUT_MS);
+        // the panes slide off while the game's cart spins and slots into its tile
+        closeWindow();
+        finishExits();
+        if (grid != null) grid.seat(gone);
+        if (showcase != null) showcase.leave();
+        if (Glass.motionScale() == 0f) gone.run();
+        else handler.postDelayed(gone, SEAT_TIMEOUT_MS);
     }
 
-    /** The auto-start's way in (no cart to watch): ready the game and open it on this thread. */
+    private void sound(MenuSounds.Sound which) { if (sounds != null) sounds.play(which); }
+
+    /** The music and wallpaper play while the picker is on screen with nothing in the way: no splash, no launch under way. */
+    private void syncPlayback() {
+        boolean playing = resumed && !starting && !waitingForLaunchConsent && splash == null && !isFinishing();
+        wallClock.play(playing);
+        if (menuMusic != null) menuMusic.setPlaying(playing);
+    }
+
+    private static final long SPLASH_IN_MS = 500, SPLASH_HOLD_MS = 900, SPLASH_OUT_MS = 600;
+    private static final float SPLASH_FROM_SCALE = 0.8f, SPLASH_OUT_SCALE = 1.2f, SPLASH_MARK_SHARE = 0.35f;
+
+    /**
+     * The splash, once for each start of the app: the mark and the name zoom and fade in over the ground with the
+     * splash sound, then zoom and fade out onto the picker. It is not shown on the way straight into a game.
+     */
+    private void showSplash() {
+        if (splashPlayed || splash != null) return;
+        splashPlayed = true;
+        FrameLayout cover = new FrameLayout(this);
+        cover.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[] {look.groundTop, look.groundBottom}));
+        cover.setClickable(true); // touches stop here
+        LinearLayout logo = new LinearLayout(this);
+        logo.setOrientation(LinearLayout.VERTICAL);
+        logo.setGravity(Gravity.CENTER_HORIZONTAL);
+        ImageView mark = new ImageView(this);
+        mark.setImageDrawable(Glass.mark(this));
+        int width = Math.round(Math.min(getResources().getDisplayMetrics().widthPixels, getResources().getDisplayMetrics().heightPixels) * SPLASH_MARK_SHARE);
+        Drawable markShape = mark.getDrawable();
+        logo.addView(mark, new LinearLayout.LayoutParams(width, Math.round(width * (float) markShape.getIntrinsicHeight() / markShape.getIntrinsicWidth())));
+        TextView name = Glass.label(this, look, Glass.APP_NAME, 28, Glass.SEMIBOLD, look.ink);
+        name.setPadding(0, dp(this, 12), 0, 0);
+        logo.addView(name);
+        cover.addView(logo, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+        logo.setAlpha(0f);
+        logo.setScaleX(SPLASH_FROM_SCALE);
+        logo.setScaleY(SPLASH_FROM_SCALE);
+        ((ViewGroup) getWindow().getDecorView()).addView(cover, new FrameLayout.LayoutParams(-1, -1));
+        // the grid's and the top view's GL surfaces sit above the window, so the cover cannot hide them: hide the content instead
+        View content = findViewById(android.R.id.content);
+        content.setVisibility(View.INVISIBLE);
+        splash = cover;
+        sound(MenuSounds.Sound.SPLASH);
+        if (Glass.motionScale() == 0f) { endSplash(cover); return; }
+        logo.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(SPLASH_IN_MS).setInterpolator(new DecelerateInterpolator())
+                .withEndAction(() -> cover.animate().alpha(0f).setStartDelay(SPLASH_HOLD_MS).setDuration(SPLASH_OUT_MS).withStartAction(() -> {
+                    logo.animate().alpha(0f).scaleX(SPLASH_OUT_SCALE).scaleY(SPLASH_OUT_SCALE).setDuration(SPLASH_OUT_MS).start();
+                    content.setAlpha(0f);
+                    content.setVisibility(View.VISIBLE);
+                    content.animate().alpha(1f).setDuration(SPLASH_OUT_MS).start();
+                }).withEndAction(() -> endSplash(cover)).start()).start();
+    }
+
+    private void endSplash(FrameLayout cover) {
+        if (splash != cover) return;
+        splash = null;
+        cover.animate().cancel();
+        cover.getChildAt(0).animate().cancel();
+        View content = findViewById(android.R.id.content);
+        content.animate().cancel();
+        content.setVisibility(View.VISIBLE);
+        content.setAlpha(1f);
+        if (cover.getParent() instanceof ViewGroup) ((ViewGroup) cover.getParent()).removeView(cover);
+        if (resumed && grid != null) grid.enter();
+        syncPlayback();
+        playShortcut();
+    }
+
+    /** Auto-start has no cart animation, but may still have layers to stage. */
     private void launchNow(String id) {
-        try { open(prepare(this, id)); }
-        catch (Exception e) { Log.w(TAG, "Starting " + id, e); startFailed(id); }
+        if (isFinishing() || isDestroyed() || starting) return;
+        waitingForLaunchConsent = false;
+        starting = true;
+        syncPlayback();
+        Context app = getApplicationContext();
+        new Thread(() -> {
+            try {
+                Intent intent = prepare(app, id);
+                handler.post(() -> open(intent, id, true));
+            } catch (Exception e) {
+                Log.w(TAG, "Preparing " + id + " to start", e);
+                handler.post(() -> { if (!isFinishing() && !isDestroyed()) startFailed(id, e.getMessage(), true); });
+            }
+        }, "emblem-start").start();
     }
 
     /**
      * Readies a game to open: a setup or move that was cut short is settled, then its files are checked and its
-     * Intent made. A few file checks, so any thread.
+     * Intent made. This may re-stage mods, so run it on a worker.
      */
     private static Intent prepare(Context c, String id) throws Exception {
         GameImport.recoverBeforeLaunch(c, id);
@@ -891,21 +1787,51 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         return GameLaunch.intent(c, id);
     }
 
-    private void open(Intent game) {
-        GameLaunch.start(this, game);
+    /** Preparation or the cart timeout can finish after Home. Only launch from the foreground. */
+    private void open(Intent game, String id, boolean auto) {
+        if (isFinishing() || isDestroyed()) return;
+        if (!resumed) { pendingOpen = () -> open(game, id, auto); return; }
+        try { GameLaunch.start(this, game); }
+        catch (RuntimeException e) { Log.w(TAG, "Starting " + id, e); startFailed(id, e.getMessage(), auto); return; }
         // the art goes in onDestroy, once the fade to the game is over: let go of it here and the fade starts from a
         // bare navy window
         finish();
     }
 
-    /** The game could not be readied: its card is out (the picker says so), else its page opens to fix its files. */
-    private void startFailed(String id) {
+    /** A start that didn't happen: the cart, the panes and the grid are back. */
+    private void comeBack() {
+        if (grid != null) grid.unseat();
+        if (showcase != null) showcase.comeBack();
+    }
+
+    /** A failed auto-start goes to the picker, where Play can open the game's setup page. */
+    private void startFailed(String id, String reason, boolean auto) {
+        if (isFinishing() || isDestroyed()) return;
+        if (!resumed && !auto) { pendingOpen = () -> startFailed(id, reason, false); return; }
         starting = false;
-        if (cartStage != null) cartStage.unseat();
-        if (GameStorage.place(this, id) == GameStorage.Place.CARD_MISSING) { game = Math.max(0, ids.indexOf(id)); refill(); showGame(); return; }
-        EmblemGames.setLaunchFailed(this, id, true);
-        startActivity(new Intent(this, ExaltHome.class).putExtra(ExaltHome.EXTRA_GAME, id));
-        finish();
+        syncPlayback();
+        comeBack();
+        boolean cardOut = GameStorage.place(this, id) == GameStorage.Place.CARD_MISSING;
+        if (!cardOut) EmblemGames.setLaunchFailed(this, id, true);
+        if (cardOut || auto) {
+            loadGames();
+            game = Math.max(0, ids.indexOf(id));
+            if (resumed) {
+                loadArt();
+                if (!placeList()) { fillGrid(); showGame(); }
+                if (grid != null && splash == null) grid.enter();
+            }
+            showStartNote(cardOut ? GameStorage.CARD_OUT : reason == null ? "The game couldn't start." : reason);
+            return;
+        }
+        if (reason != null) android.widget.Toast.makeText(this, reason, android.widget.Toast.LENGTH_LONG).show();
+        openPage(id);
+    }
+
+    /** On the auto-start path the picker may not have a window until it resumes. */
+    private void showStartNote(String text) {
+        if (resumed) showNote(text);
+        else pendingStartNote = text;
     }
 
     // --- the game's process -----------------------------------------------------------------------
@@ -928,7 +1854,8 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         return null;
     }
 
-    private static int processId(Context c) {
+    /** The game process's ID, or -1 when it isn't running. */
+    static int processId(Context c) {
         ActivityManager am = c.getSystemService(ActivityManager.class);
         List<ActivityManager.RunningAppProcessInfo> processes = am == null ? null : am.getRunningAppProcesses();
         if (processes == null) return -1;
@@ -941,16 +1868,34 @@ public final class GamePicker extends Activity implements DisplayManager.Display
      * Ends the game's process unless it is running this very game (then the game just comes back to the front), so
      * that another game starts in a fresh process with nothing of the last one's code loaded. Blocking (up to
      * END_TIMEOUT_MS): a worker thread. The callers warned about unsaved progress where a game was open.
+     * Returns whether the game starts anew (the caller then adds GameLaunch.FRESH_TASK).
      */
-    static void endOtherGame(Context c, String id) throws java.io.IOException {
-        if (processId(c) == -1) return;
+    static boolean endOtherGame(Context c, String id) throws java.io.IOException {
+        GameLaunch.checkCode(c, id);
+        if (processId(c) == -1) return true;
         String running = runningGame(c);
-        if (id.equals(running)) return;
+        if (id.equals(running)) return false;
         Log.i(TAG, "Ending the game's process (" + (running != null ? running : "no game open") + ") to start " + id);
         endGame(c);
+        return true;
     }
 
     static final long END_TIMEOUT_MS = 5000;
+    /** The game process endGame ended last: files/ended_pid holds its process ID. */
+    private static final String ENDED_PID = "ended_pid";
+
+    /** The process ID of the game process endGame ended last, or -1. */
+    static int endedPid(Context c) {
+        try {
+            return Integer.parseInt(new String(java.nio.file.Files.readAllBytes(new java.io.File(c.getFilesDir(), ENDED_PID).toPath()),
+                    java.nio.charset.StandardCharsets.US_ASCII).trim());
+        } catch (java.nio.file.NoSuchFileException e) {
+            return -1;
+        } catch (java.io.IOException | NumberFormatException e) {
+            Log.w(TAG, "Reading " + ENDED_PID, e);
+            return -1;
+        }
+    }
 
     /**
      * Ends the game's process, whichever game it runs, and returns once it is gone. Blocking (up to END_TIMEOUT_MS): a
@@ -959,49 +1904,43 @@ public final class GamePicker extends Activity implements DisplayManager.Display
     static void endGame(Context c) throws java.io.IOException {
         int pid = processId(c);
         if (pid == -1) return;
+        String ended = runningGame(c);
+        // recorded first, so the exit Android records for it is known as this app's own (LogExporter, FlightLog); if
+        // it can't be, that exit is only reported as a kill
+        try { java.nio.file.Files.write(new java.io.File(c.getFilesDir(), ENDED_PID).toPath(), Integer.toString(pid).getBytes(java.nio.charset.StandardCharsets.US_ASCII)); }
+        catch (java.io.IOException e) { Log.w(TAG, "Recording the ended game process " + pid, e); }
         android.os.Process.killProcess(pid);
         long deadline = android.os.SystemClock.uptimeMillis() + END_TIMEOUT_MS;
         // Android has no wait for another process's end: look until the system no longer lists it
         while (processId(c) == pid) {
             if (android.os.SystemClock.uptimeMillis() >= deadline)
                 throw new java.io.IOException("The open game didn't close (process " + pid + " still running after " + END_TIMEOUT_MS / 1000
-                        + " s). Close EmblemDS from the recent apps, then try again.");
+                        + " s). Close 3comp from the recent apps, then try again.");
             try { Thread.sleep(50); }
             catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new java.io.IOException("Stopped waiting for the open game to close.", e); }
         }
-    }
-
-    private static int dp(Context context, int value) {
-        return Math.round(value * context.getResources().getDisplayMetrics().density);
+        // ended on purpose: a start cut short here is not a failed one (once the process is gone and can't mark it again)
+        if (ended != null) EmblemGames.setLaunchAttempt(c, ended, false);
     }
 
     /**
-     * The second screen: the showcase (the main display is the bottom one), or the strip and its lines on the chosen
-     * game's ground (the main display is the top one). Touchable, never focused: the D-pad and A go to the picker's
-     * window.
+     * The second screen: the top view (the main display is the bottom one), or the grid (the main display is the top
+     * one). Touchable, never focused: the D-pad and A go to the picker's window.
      */
     private final class SecondScreen extends Presentation {
-        private final boolean strip;
+        /** Whether it shows the top view (else the grid). */
+        final boolean top;
 
-        SecondScreen(Context context, Display display, boolean strip) { super(context, display); this.strip = strip; }
+        SecondScreen(Context context, Display display, boolean top) { super(context, display); this.top = top; }
 
         @Override
         protected void onCreate(Bundle savedInstanceState) {
             super.onCreate(savedInstanceState);
             Window window = getWindow();
             if (window != null) window.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL);
-            if (strip) {
-                FrameLayout screen = new FrameLayout(getContext());
-                screen.setBackground(secondGround);
-                int pad = dp(getContext(), 18);
-                screen.setPadding(pad, pad, pad, pad);
-                screen.addView(listScreen(getContext()), new FrameLayout.LayoutParams(-1, -1));
-                setContentView(screen);
-            } else {
-                showcase = new Showcase(getContext());
-                setContentView(showcase);
-            }
-            fullscreen(window);
+            View content = top ? topScreen(getContext()) : gridScreen(getContext());
+            setContentView(withWallpaper(content));
+            fullscreen(window, content);
         }
     }
 }

@@ -34,16 +34,21 @@ public final class SavesProvider extends DocumentsProvider {
 
     @Override public boolean onCreate() { return true; }
 
+    /** The name the system file picker shows: the app's own label (both flavors use this provider). */
+    private String title() {
+        return getContext().getApplicationInfo().loadLabel(getContext().getPackageManager()) + " saves";
+    }
+
     @Override public Cursor queryRoots(String[] projection) {
         MatrixCursor roots = new MatrixCursor(projection != null ? projection : ROOT_COLUMNS);
         roots.newRow().add(Root.COLUMN_ROOT_ID, ROOT).add(Root.COLUMN_FLAGS, Root.FLAG_LOCAL_ONLY)
-            .add(Root.COLUMN_TITLE, "Zakuroishi saves").add(Root.COLUMN_DOCUMENT_ID, ROOT).add(Root.COLUMN_ICON, getContext().getApplicationInfo().icon);
+            .add(Root.COLUMN_TITLE, title()).add(Root.COLUMN_DOCUMENT_ID, ROOT).add(Root.COLUMN_ICON, getContext().getApplicationInfo().icon);
         return roots;
     }
 
     @Override public Cursor queryDocument(String id, String[] projection) throws FileNotFoundException {
         MatrixCursor result = new MatrixCursor(projection != null ? projection : DOCUMENT_COLUMNS);
-        if (ROOT.equals(id)) row(result, ROOT, "Zakuroishi saves", Document.MIME_TYPE_DIR, 0, 0, 0);
+        if (ROOT.equals(id)) row(result, ROOT, title(), Document.MIME_TYPE_DIR, 0, 0, 0);
         else add(result, id);
         return result;
     }

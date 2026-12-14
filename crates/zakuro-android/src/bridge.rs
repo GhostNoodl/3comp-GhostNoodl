@@ -23,8 +23,42 @@ pub enum Command {
     Exit,
     /// Recall Fate: back to the start of that turn's player phase (Fire Emblem Awakening)
     Recall(u16),
+    /// The screens' layout from now on: ExaltDS on a phone keeps one for each way the phone is held (`phone_layouts`),
+    /// and this one is for the portrait window or the landscape one.
+    Layout { layout: crate::settings::Layout, portrait: bool },
+    /// The sidebar's Fast Forward choices, from now on.
+    FastForward { max: i32, mode: crate::settings::FastForwardMode },
 }
+
+/// LAYOUT's argument (the bits above the command id): the low 3 index this, and 8 is set for portrait. Game.java's
+/// NATIVE_LAYOUTS has the same order.
+const LAYOUTS: [crate::settings::Layout; 6] = {
+    use crate::settings::Layout::*;
+    [Stacked, SideBySide, TopOnly, BottomOnly, LargeTop, OneScreen]
+};
 use crate::input::VirtualInput;
+type SecondTouchPoint = (f32, f32, u32, u32);
+
+#[derive(Default)]
+struct SecondTouch {
+    current: Option<SecondTouchPoint>,
+    pending: Option<SecondTouchPoint>,
+}
+
+impl SecondTouch {
+    fn update(&mut self, touch: Option<SecondTouchPoint>) {
+        if self.current.is_none() && touch.is_some() {
+            self.pending = touch;
+        }
+        self.current = touch;
+    }
+
+    fn poll(&mut self, latch_short_presses: bool) -> Option<SecondTouchPoint> {
+        let pending = self.pending.take();
+        self.current.or(pending.filter(|_| latch_short_presses))
+    }
+}
+
 struct State {
     commands: VecDeque<Command>,
     input: VirtualInput,
@@ -33,7 +67,7 @@ struct State {
     /// which of Game's second-display surfaces second_window is (Game passes it back with a failure)
     second_generation: i32,
     second_changed: bool,
-    second_touch: Option<(f32, f32, u32, u32)>,
+    second_touch: SecondTouch,
     /// the software keyboard's text and the button pressed, once typed.
     keyboard: Option<(String, usize)>,
 }
@@ -49,7 +83,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     second_window: None,
     second_generation: 0,
     second_changed: false,
-    second_touch: None,
+    second_touch: SecondTouch { current: None, pending: None },
     keyboard: None,
 });
 
@@ -70,10 +104,18 @@ impl Drop for Session {
         state.waker = None;
         state.second_window = None;
         state.second_changed = false;
-        state.second_touch = None;
+        state.second_touch = SecondTouch::default();
         state.input = VirtualInput::default();
         state.commands.clear();
     }
+}
+/// A command the runtime gives itself, taken with Java's on the next turn of its loop.
+pub fn request(command: Command) {
+    STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .commands
+        .push_back(command);
 }
 pub fn pending() -> Vec<Command> {
     STATE
@@ -93,7 +135,7 @@ pub fn input() -> VirtualInput {
 pub fn clear_input() {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     state.input = VirtualInput::default();
-    state.second_touch = None;
+    state.second_touch = SecondTouch::default();
 }
 
 /// the software keyboard's answer, once the dialog closed.
@@ -117,6 +159,18 @@ pub extern "system" fn Java_io_github_zakuro_android_Game_nativeKeyboard(
 
 /// Low 4 bits are the command id, the rest is the save-state slot (0 for plain SAVE/LOAD).
 fn decode(command: i32) -> Option<Command> {
+    if command & 15 == 10 {
+        let argument = usize::try_from(command >> 4).ok()?;
+        let layout = *LAYOUTS.get(argument & 7)?;
+        return (argument >> 4 == 0).then_some(Command::Layout { layout, portrait: argument & 8 != 0 });
+    }
+    if command & 15 == 11 {
+        // Game.setFastForward: the top level in the low 2 bits, 4 for hold
+        let argument = command >> 4;
+        let max = argument & 3;
+        let mode = if argument & 4 != 0 { crate::settings::FastForwardMode::Hold } else { crate::settings::FastForwardMode::Toggle };
+        return (argument >> 3 == 0 && crate::settings::FAST_FORWARD_LEVELS.contains(&max)).then_some(Command::FastForward { max, mode });
+    }
     if command & 15 == 8 {
         return u16::try_from(command >> 4).ok().filter(|turn| *turn > 0).map(Command::Recall);
     }
@@ -219,8 +273,8 @@ pub fn second_surface() -> Option<(Option<ndk::native_window::NativeWindow>, i32
     state.second_changed = false;
     Some((state.second_window.take(), state.second_generation))
 }
-pub fn second_touch() -> Option<(f32, f32, u32, u32)> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner()).second_touch
+pub fn second_touch(latch_short_presses: bool) -> Option<SecondTouchPoint> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).second_touch.poll(latch_short_presses)
 }
 #[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_Game_nativeSecondSurface(
@@ -243,7 +297,7 @@ pub extern "system" fn Java_io_github_zakuro_android_Game_nativeSecondSurface(
     state.second_window = window;
     state.second_generation = generation;
     state.second_changed = true;
-    state.second_touch = None;
+    state.second_touch = SecondTouch::default();
     if let Some(waker) = &state.waker {
         waker.wake();
     }
@@ -258,13 +312,10 @@ pub extern "system" fn Java_io_github_zakuro_android_Game_nativeSecondTouch(
     width: jint,
     height: jint,
 ) {
+    let touch = (pressed != 0 && x.is_finite() && y.is_finite() && width > 0 && height > 0)
+        .then_some((x, y, width as u32, height as u32));
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    state.second_touch = (pressed != 0
-        && x.is_finite()
-        && y.is_finite()
-        && width > 0
-        && height > 0)
-        .then_some((x, y, width.max(0) as u32, height.max(0) as u32));
+    state.second_touch.update(touch);
     if let Some(waker) = &state.waker {
         waker.wake();
     }
@@ -318,6 +369,41 @@ pub extern "system" fn Java_io_github_zakuro_android_Game_nativeFrameTimes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn layout_command_carries_the_layout() {
+        use crate::settings::Layout;
+        assert!(matches!(decode(10), Some(Command::Layout { layout: Layout::Stacked, portrait: false })));
+        assert!(matches!(decode(10 | ((8 | 5) << 4)), Some(Command::Layout { layout: Layout::OneScreen, portrait: true })));
+        assert!(decode(10 | (6 << 4)).is_none());
+        assert!(decode(10 | (16 << 4)).is_none());
+        use crate::settings::FastForwardMode::{Hold, Toggle};
+        assert!(matches!(decode(11 | (3 << 4)), Some(Command::FastForward { max: 3, mode: Toggle })));
+        assert!(matches!(decode(11 | ((4 | 2) << 4)), Some(Command::FastForward { max: 2, mode: Hold })));
+        assert!(decode(11).is_none() && decode(11 | (1 << 4)).is_none() && decode(11 | ((8 | 3) << 4)).is_none());
+    }
+    #[test]
+    fn second_touch_delivers_an_unpolled_tap_once_when_enabled() {
+        let point = (12.0, 24.0, 320, 240);
+        let mut touch = SecondTouch::default();
+        touch.update(Some(point));
+        touch.update(None);
+        assert_eq!(touch.poll(true), Some(point));
+        assert_eq!(touch.poll(true), None);
+
+        touch.update(Some(point));
+        touch.update(None);
+        assert_eq!(touch.poll(false), None);
+        assert_eq!(touch.poll(true), None);
+
+        touch.update(Some(point));
+        assert_eq!(touch.poll(true), Some(point));
+        let moved = (13.0, 25.0, 320, 240);
+        touch.update(Some(moved));
+        assert_eq!(touch.poll(true), Some(moved));
+        touch.update(None);
+        assert_eq!(touch.poll(true), None);
+    }
+
     #[test]
     fn command_ids_carry_the_state_slot() {
         assert!(matches!(decode(1), Some(Command::Save(0))));

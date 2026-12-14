@@ -111,6 +111,11 @@ impl Replay {
         self.clock
     }
 
+    /// whether every recorded change has been played.
+    pub fn finished(&self) -> bool {
+        self.next >= self.changes.len()
+    }
+
     /// the input of a frame, frames asked for in order.
     pub fn input(&mut self, frame: u64) -> InputState {
         while let Some(&(start, input)) = self.changes.get(self.next) {

@@ -30,12 +30,16 @@ impl Changes {
         let updated = update.is_some_and(|update| crate::loader::attach_update(&mut title, update));
         // the mods' exheader, or the update's, which says where its code's
         // segments are
-        let exheader = data_dir
-            .and_then(|data_dir| crate::mods::exheader(&title, data_dir))
-            .map(|(bytes, _)| bytes)
-            .or_else(|| updated.then(|| title.exheader_bytes().to_vec()));
-        crate::mods::lay(&mut title, data_dir);
-        let (code, code_modded) = crate::mods::code(&title, data_dir).map_err(|error| format!("the game's code can't be read: {error}"))?;
+        let modded_exheader = match data_dir {
+            Some(data_dir) => crate::mods::exheader(&title, data_dir).map_err(|error| error.to_string())?,
+            None => None,
+        };
+        let exheader = modded_exheader.map(|(bytes, _)| bytes).or_else(|| updated.then(|| title.exheader_bytes().to_vec()));
+        crate::mods::lay(&mut title, data_dir).map_err(|error| error.to_string())?;
+        let (code, code_modded) = crate::mods::code(&title, data_dir).map_err(|error| match error {
+            zakuro_fs::FsError::ModFile { .. } => error.to_string(),
+            _ => format!("the game's code can't be read: {error}"),
+        })?;
         let code = (code_modded || updated).then_some(code);
         // 3dsrecomp reads the modules the game has, the update's version of
         // one, and the mods' over either. one either adds is left to the
@@ -101,10 +105,11 @@ fn mods_modules(layered: &zakuro_fs::layered::Layered, wanted: impl Fn(&str) -> 
     layered.modded_files(wanted).map_err(|error| format!("the mods' modules can't be read: {error}"))
 }
 
-/// whether the RomFS file at path is code 3dsrecomp reads, a CRO module or
-/// the static module that describes the executable.
+/// whether the RomFS file at path is code 3dsrecomp reads, a CRO module, a
+/// cro.sarc packing them (Smash's, which its update replaces whole) or the
+/// static module that describes the executable.
 pub fn is_module(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
-    path.ends_with(".cro") || path == "static.crs"
+    path.ends_with(".cro") || path.rsplit('/').next() == Some("cro.sarc") || path == "static.crs"
 }
 

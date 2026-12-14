@@ -24,14 +24,14 @@ public final class UpdaterCheck {
 
     public static void main(String[] args) throws Exception {
         // the asset named for the tag wins, whatever comes first in the list
-        require(pick("v1.0", asset("test-build.apk", 5), asset("EmblemDS-v1.0.apk", 9)).name.equals("EmblemDS-v1.0.apk"));
-        require(pick("v0.1.7", asset("ExaltDS-v0.1.7.apk", 9), asset("notes.txt", 1)).name.equals("ExaltDS-v0.1.7.apk"));
-        require(pick("v1.0", asset("EmblemDS-v1.0.apk", 9)).size == 9);
-        fails("has no ExaltDS-v1.0.apk or EmblemDS-v1.0.apk", () -> pick("v1.0", asset("EmblemDS-v0.1.6.apk", 9), asset("emblemds-v1.0.apk", 9)));
-        fails("two APKs", () -> pick("v1.0", asset("ExaltDS-v1.0.apk", 9), asset("EmblemDS-v1.0.apk", 9)));
+        require(pick("v1.0", asset("test-build.apk", 5), asset("3comp-v1.0.apk", 9)).name.equals("3comp-v1.0.apk"));
+        require(pick("v1.0.1", asset("notes.txt", 1), asset("3comp-v1.0.1.apk", 9)).size == 9);
+        // a copy under an old name doesn't count, beside the APK or alone
+        require(pick("v1.0", asset("EmblemDS-v1.0.apk", 9), asset("3comp-v1.0.apk", 8)).size == 8);
+        fails("has no 3comp-v1.0.apk", () -> pick("v1.0", asset("EmblemDS-v1.0.apk", 9), asset("3comp-v0.9.apk", 9), asset("3COMP-v1.0.apk", 9)));
         fails("not served from this app's releases", () -> ExaltUpdater.apkAsset("v1.0",
-                Arrays.asList(new ExaltUpdater.Asset("EmblemDS-v1.0.apk", "https://example.com/EmblemDS-v1.0.apk", 9)), DOWNLOADS));
-        fails("no size", () -> pick("v1.0", asset("EmblemDS-v1.0.apk", 0)));
+                Arrays.asList(new ExaltUpdater.Asset("3comp-v1.0.apk", "https://example.com/3comp-v1.0.apk", 9)), DOWNLOADS));
+        fails("no size", () -> pick("v1.0", asset("3comp-v1.0.apk", 0)));
 
         // the notes' SHA-256: missing is null (the caller refuses), repeated is fine, two different ones are an error
         require(ExaltUpdater.notesSha256("Fixes.\n\nSHA-256: " + HASH.toUpperCase(Locale.ROOT)).equals(HASH));
@@ -60,6 +60,9 @@ public final class UpdaterCheck {
         require(ExaltUpdater.newer("v1.0", "0.1.6"));
         require(!ExaltUpdater.newer("v0.1.6", "0.1.6"));
         require(!ExaltUpdater.newer("nightly", "0.1.6"));
+        // 3comp starts again at 1.0.0: the release it came from is not offered again, its next one is
+        require(!ExaltUpdater.newer("v1.0.0", "1.0.0"));
+        require(ExaltUpdater.newer("v1.0.1", "1.0.0"));
         System.out.println("UpdaterCheck: " + checks + " checks passed");
     }
 }

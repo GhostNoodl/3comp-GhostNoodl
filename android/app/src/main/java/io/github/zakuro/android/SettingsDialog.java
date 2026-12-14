@@ -16,11 +16,12 @@ final class SettingsDialog {
     private final Activity activity;
     private final File version;
     private final GameSettings settings;
+    private final boolean oneScreen;
     private final String title;
     private final Palette p;
     private final Runnable saved, closed, repair, textures, mods;
     private final boolean inGame;
-    private boolean saving;
+    private boolean saving, resetTouchOnSave;
     private AlertDialog rootDialog;
 
     static void show(Activity activity, String id, File version, String title, boolean inGame,
@@ -32,6 +33,8 @@ final class SettingsDialog {
         this.activity = activity; this.version = version; this.title = title; this.inGame = inGame;
         this.saved = saved; this.closed = closed; this.repair = repair; this.textures = textures; this.mods = mods;
         settings = GameSettings.load(activity, id);
+        EmblemGames.Entry entry = EmblemGames.entry(id);
+        oneScreen = EmblemGames.oneScreen(entry);
         p = new Palette(activity);
     }
     private int dp(int value) { return Math.round(value * activity.getResources().getDisplayMetrics().density); }
@@ -60,16 +63,16 @@ final class SettingsDialog {
     }
     private AlertDialog.Builder dialog(String heading, LinearLayout content) {
         ScrollView scroll = new ScrollView(activity); scroll.setFillViewport(true); scroll.setTag("page"); scroll.addView(content);
+        Glass.fadeEdges(scroll);
         return new AlertDialog.Builder(activity, p.dialogTheme()).setTitle(heading).setView(scroll);
     }
     private void show(AlertDialog dialog) { show(dialog, null, false); }
     private void show(AlertDialog dialog, BooleanSupplier dirty) { show(dialog, dirty, false); }
-    private void focusCancel(AlertDialog dialog) { Button cancel = dialog.getButton(DialogInterface.BUTTON_NEGATIVE); cancel.post(cancel::requestFocus); }
     private String snapshot(GameSettings s, String name) { return s.json() + "|" + name + "|" + s.resolution + "|" + s.textures + "|" + s.driver; }
     private void confirm(String heading, String message, String yes, String no, Runnable action) {
         AlertDialog ask = new AlertDialog.Builder(activity, p.dialogTheme()).setTitle(heading).setMessage(message)
             .setPositiveButton(yes, (d, w) -> action.run()).setNegativeButton(no, null).create();
-        show(ask, null, true); focusCancel(ask);
+        show(ask, null, true); Palette.focusCancel(ask);
     }
     /** Cancel and B close at once, or ask first when the draft differs from where it started. */
     private void leave(AlertDialog dialog, BooleanSupplier dirty) {
@@ -80,6 +83,8 @@ final class SettingsDialog {
         dialog.setOnShowListener(d -> {
             if (dirty != null) {
                 dialog.setCanceledOnTouchOutside(false);
+                if (android.os.Build.VERSION.SDK_INT >= 33) dialog.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                        android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, () -> leave(dialog, dirty));
                 dialog.getButton(DialogInterface.BUTTON_NEGATIVE).setOnClickListener(v -> leave(dialog, dirty));
             }
             p.dialog(dialog, destructive);
@@ -87,16 +92,18 @@ final class SettingsDialog {
             if (list != null) list.setSelector(p.row());
             dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
         });
+        Palette.Press a = new Palette.Press(), clear = new Palette.Press();
         dialog.setOnKeyListener((d, code, event) -> {
             if (code == KeyEvent.KEYCODE_BUTTON_A) {
-                if (event.getAction() == KeyEvent.ACTION_UP) {
+                if (a.released(dialog, event)) {
                     ListView items = dialog.getListView();
                     int selected = items == null ? -1 : items.getSelectedItemPosition();
                     if (selected >= 0 && items.hasFocus()) items.performItemClick(items.getSelectedView(), selected, items.getItemIdAtPosition(selected));
-                    else if (dialog.getCurrentFocus() != null) dialog.getCurrentFocus().performClick();
+                    else dialog.getCurrentFocus().performClick();
                 }
                 return true;
             }
+            if (event.isCanceled()) return false;
             Button positive = dialog.getButton(DialogInterface.BUTTON_POSITIVE);
             if (code == KeyEvent.KEYCODE_BUTTON_START && positive != null) {
                 if (event.getAction() == KeyEvent.ACTION_UP) positive.performClick();
@@ -111,7 +118,7 @@ final class SettingsDialog {
             if (code == KeyEvent.KEYCODE_BUTTON_X) { // same path as a long press, e.g. clear a binding
                 View focus = dialog.getCurrentFocus();
                 if (focus == null) return false;
-                if (event.getAction() == KeyEvent.ACTION_UP) focus.performLongClick();
+                if (clear.released(dialog, event)) focus.performLongClick();
                 return true;
             }
             if (code == KeyEvent.KEYCODE_BUTTON_B || code == KeyEvent.KEYCODE_BACK) {
@@ -151,6 +158,10 @@ final class SettingsDialog {
             }, "remove-mods").start();
         });
     }
+    private void saveSettings() {
+        settings.save(activity);
+        if (resetTouchOnSave) TouchControls.reset(activity);
+    }
     private void root() {
         LinearLayout content = column();
         content.addView(text(inGame ? "Changes apply after Save & restart. In-game saves are preserved; unsaved progress restarts." : "Settings are saved for this game and apply the next time you play.", true));
@@ -181,40 +192,54 @@ final class SettingsDialog {
         if (!inGame && activity instanceof Launcher) {
             Button saves = button("Manage saves…");
             saves.setOnClickListener(v -> { rootDialog.dismiss(); ((Launcher)activity).saves(settings.id); }); addButton(content, saves);
+        }
+        if (!inGame) {
             Button shaders = button("Clear shader cache");
             shaders.setOnClickListener(v -> {
                 AlertDialog confirm = new AlertDialog.Builder(activity, p.dialogTheme()).setTitle("Clear shader cache for " + title + "?")
                     .setMessage("Removes compiled GPU shaders for this game. The next play recompiles them, which can cause brief stutters.")
                     .setPositiveButton("Clear", (d, w) -> {
-                        // compiled pipelines, the pipelines a game used, and its vertex programs
+                        // compiled pipelines, what they were precompiled for, the pipelines a game used, and its vertex programs
                         String id = settings.id.toUpperCase(Locale.ROOT);
                         long bytes = 0; boolean any = false;
-                        for (String file : new String[] {"pipelines/" + id + ".bin", "pipelines/" + id + ".keys", "programs/" + id + ".bin"}) {
+                        for (String file : new String[] {"pipelines/" + id + ".bin", "pipelines/" + id + ".precompiled", "pipelines/" + id + ".keys", "programs/" + id + ".bin"}) {
                             File cache = new File(activity.getFilesDir(), "cache/zakuro/" + file);
                             long length = cache.length();
                             if (cache.isFile() && cache.delete()) { bytes += length; any = true; }
                         }
                         Toast.makeText(activity, any ? "Shader cache cleared (" + (bytes + 1023) / 1024 + " KB)." : "No shader cache to clear.", Toast.LENGTH_SHORT).show();
                     }).setNegativeButton("Cancel", null).create(); show(confirm, null, true);
-                focusCancel(confirm);
+                Palette.focusCancel(confirm);
             }); addButton(content, shaders);
             content.addView(text("Removes compiled GPU shaders for this game. The next play recompiles them, which can cause brief stutters.", true));
+        }
+        if (!inGame && activity instanceof Launcher) {
             Button driver = button("Import Vulkan driver ZIP…");
             driver.setOnClickListener(v -> {
                 AlertDialog trust=new AlertDialog.Builder(activity, p.dialogTheme()).setTitle("Import a trusted driver for " + title + "?")
                     .setMessage("A custom Vulkan driver runs native code inside this app and can access its games and saves. Only choose a ZIP from a source you trust.")
                     .setPositiveButton("Choose ZIP",(d,w) -> { rootDialog.dismiss(); ((Launcher)activity).importDriver(settings.id); })
                     .setNegativeButton("Cancel",null).create(); show(trust);
-                focusCancel(trust);
+                Palette.focusCancel(trust);
             }); addButton(content,driver);
             content.addView(text("Only import drivers you trust: they run native code inside this app. Driver support must be included in the app build.",true));
+        }
+        if (!inGame && activity instanceof ExaltHome) {
+            Button defaults = button("Reset these settings…");
+            defaults.setOnClickListener(v -> confirm("Reset settings for " + title + "?",
+                    "Graphics, controls and cheats go back to how setup left them, with the system graphics driver. Saves, mods and textures are kept.",
+                    "Reset", "Cancel", () -> {
+                        Exalt.resetSettings(activity, settings.id);
+                        saving = true; rootDialog.dismiss(); if (saved != null) saved.run();
+                    }));
+            addButton(content, defaults);
         }
         content.addView(text("Game name", true));
         EditText name = new EditText(activity); name.setText(settings.name.isEmpty() ? title : settings.name);
         name.setSingleLine(true); name.setTextColor(p.ink); name.setMinHeight(dp(48)); name.setTextSize(17);
         name.setContentDescription("Game name"); name.setFilters(new InputFilter[]{new InputFilter.LengthFilter(100)}); content.addView(name);
         String start = snapshot(settings, name.getText().toString().trim());
-        BooleanSupplier dirty = () -> !start.equals(snapshot(settings, name.getText().toString().trim()));
+        BooleanSupplier dirty = () -> resetTouchOnSave || !start.equals(snapshot(settings, name.getText().toString().trim()));
         content.addView(text("Game ID: " + settings.id, true));
         AlertDialog.Builder builder = dialog("Game settings", content).setNegativeButton("Cancel", null);
         if (inGame) builder.setNeutralButton("Save for next start", null);
@@ -227,13 +252,13 @@ final class SettingsDialog {
         Button opening = firstGroup; opening.setFocusableInTouchMode(true); opening.post(opening::requestFocus);
         if (inGame) root.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener(v -> {
             settings.name = name.getText().toString().trim();
-            try { settings.save(activity); root.dismiss(); }
+            try { saveSettings(); root.dismiss(); }
             catch (RuntimeException e) { Toast.makeText(activity, "Settings could not be saved. Please try again.", Toast.LENGTH_LONG).show(); }
         });
         root.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener(v -> {
             settings.name = name.getText().toString().trim();
             try {
-                settings.save(activity); saving = true; root.dismiss(); if (saved != null) saved.run();
+                saveSettings(); saving = true; root.dismiss(); if (saved != null) saved.run();
             } catch (RuntimeException e) { Toast.makeText(activity, "Settings could not be saved. Please try again.", Toast.LENGTH_LONG).show(); }
         });
     }
@@ -252,6 +277,7 @@ final class SettingsDialog {
     private void group(String group) {
         GameSettings draft = settings.copy(); LinearLayout content = column();
         String start = snapshot(draft, draft.name);
+        boolean[] resetLayout = {false};
         content.addView(legend(group.equals("Button mapping") ? "A Change · B Back · X Clears · Start Done · L/R Page" : "A Change · B Back · Start Done · L/R Page"));
         if (group.equals("Display")) {
             content.addView(heading("Picture quality"));
@@ -264,7 +290,7 @@ final class SettingsDialog {
             use.setOnCheckedChangeListener((button, checked) -> draft.textures = checked); content.addView(use);
             content.addView(text(pack ? "Uses the imported pack. Higher resolutions and large textures use more GPU memory." : "No texture pack attached. Original textures are used. Import a pack from Game settings if you want one.", true));
         }
-        for (GameSettings.Setting setting : GameSettings.ALL) if (setting.group.equals(group)) {
+        for (GameSettings.Setting setting : GameSettings.ALL) if (setting.group.equals(group) && (!setting.key.equals("bonus_box") || !EmblemGames.isPokemon(draft.id)) && (!setting.key.equals("skip_cutscenes") || EmblemGames.isGen7(draft.id)) && (!setting.key.equals("touch_screen_button") || oneScreen)) {
             String section;
             switch (setting.key) {
                 case "dual_display": section = "Screens"; break;
@@ -318,13 +344,15 @@ final class SettingsDialog {
         if (group.equals("Controls")) {
             Button resetTouch=button("Reset touch controls to defaults");
             resetTouch.setOnClickListener(v -> {
-                draft.values.put("touch_controls",false); draft.values.put("touch_auto_hide",true);
+                draft.values.put("touch_controls",false); draft.values.put("touch_auto_hide",true); draft.values.put("touch_screen_button",true);
+                resetLayout[0] = true;
                 for(int i=0;i<content.getChildCount();i++) {
                     View child=content.getChildAt(i);
                     if(child instanceof Switch) {
                         Switch toggle=(Switch)child;
                         if(toggle.getText().toString().equals("Show touch controls")) toggle.setChecked(false);
                         if(toggle.getText().toString().equals("Hide touch controls with a gamepad")) toggle.setChecked(true);
+                        if(toggle.getText().toString().equals("Show the Touch screen button")) toggle.setChecked(true);
                     }
                 }
                 Toast.makeText(activity,"Touch-control defaults restored in this draft",Toast.LENGTH_SHORT).show();
@@ -332,7 +360,7 @@ final class SettingsDialog {
         }
         if (group.equals("Button mapping")) {
             content.addView(heading("Controller bindings"));
-            content.addView(text("Select an action, then press a physical controller button. Back cancels capture. Press X on an action here (or hold it) to clear its custom bindings; while capturing, choose Clear binding. Touch buttons keep their printed actions. Fast-forward restores normal speed when released.", true));
+            content.addView(text("Select an action, then press a physical controller button. Back cancels capture. Press X on an action here (or hold it) to clear its custom bindings; while capturing, choose Clear binding. Touch buttons keep their printed actions. Fast-forward restores normal speed when released. Quick save and Quick load have no button until you bind one; Quick load asks before it loads. Any key counts, including a handheld's extra buttons.", true));
             for (String target : GameSettings.BINDING_TARGETS) {
                 Button bind = button(bindingLabel(draft,target));
                 bind.setOnClickListener(v -> {
@@ -340,11 +368,12 @@ final class SettingsDialog {
                             .setMessage("Press a physical controller button. Back cancels.").setNegativeButton("Cancel", null)
                             .setNeutralButton("Clear binding", (d, w) -> { draft.controllerBindings.values().removeIf(target::equals); refreshBindings(content,draft); }).create();
                     show(capture);
+                    int[] pressed = {-1};
                     capture.setOnKeyListener((d, code, event) -> {
+                        // any key: a handheld's extra buttons (back paddles, M-keys) often do not report as a gamepad
                         if (code == KeyEvent.KEYCODE_BACK || code < 0 || code > 1024) return false;
-                        if ((event.getSource() & android.view.InputDevice.SOURCE_GAMEPAD) != android.view.InputDevice.SOURCE_GAMEPAD
-                                && (event.getSource() & android.view.InputDevice.SOURCE_DPAD) != android.view.InputDevice.SOURCE_DPAD) return false;
-                        if (event.getAction() == KeyEvent.ACTION_UP) {
+                        if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) pressed[0] = code;
+                        if (!event.isCanceled() && event.getAction() == KeyEvent.ACTION_UP && pressed[0] == code) {
                             draft.controllerBindings.put(Integer.toString(code),target);
                             refreshBindings(content,draft); d.dismiss();
                         }
@@ -360,11 +389,12 @@ final class SettingsDialog {
         if (group.equals("Motion")) content.addView(text("To recalibrate during play, open the game menu and choose Recalibrate motion, then hold the device still.", true));
         if (group.equals("System")) enhancements(content, draft);
         AlertDialog dialog = dialog(group, content).setNegativeButton("Cancel", null).setPositiveButton("Done", (d, which) -> {
+            resetTouchOnSave |= resetLayout[0];
             settings.driver=draft.driver;
             settings.controllerBindings.clear(); settings.controllerBindings.putAll(draft.controllerBindings);
             settings.values.clear(); settings.values.putAll(draft.values); settings.resolution = draft.resolution; settings.textures = draft.textures;
             settings.enhancements.clear(); settings.enhancements.addAll(draft.enhancements);
-        }).create(); show(dialog, () -> !start.equals(snapshot(draft, draft.name)));
+        }).create(); show(dialog, () -> resetLayout[0] || !start.equals(snapshot(draft, draft.name)));
     }
     private String losslessState() {
         return LosslessImport.ready(activity.getFilesDir()) ? "Shaders imported. They apply to every game with Frame generation on." : "Not imported yet. Copy Lossless.dll from your own Lossless Scaling folder to this device and choose it here. It is translated on the device and the app keeps no copy of the file.";
@@ -377,7 +407,11 @@ final class SettingsDialog {
     }
     private static String label(String value) {
         switch (value) {
-            case "fast_forward": return "Fast-forward (hold)";
+            case "fast_forward": return "Fast forward: faster";
+            case "fast_forward_down": return "Fast forward: slower";
+            case "touch_screen": return "Touch screen (One screen) or swap screens";
+            case "quick_save": return "Quick save";
+            case "quick_load": return "Quick load";
             case "gpu": return "GPU";
             case "cpu": return "CPU";
             case "async": return "Asynchronous";
@@ -387,6 +421,7 @@ final class SettingsDialog {
             case "large_top": return "Large top, small bottom";
             case "top_only": return "Top screen only";
             case "bottom_only": return "Bottom screen only";
+            case "one_screen": return "One screen, bottom on demand";
             case "circle_pad": return "Circle Pad";
             case "c_stick": return "C-stick";
             case "cursor": return "Touch cursor";
@@ -400,28 +435,34 @@ final class SettingsDialog {
         if (value instanceof Boolean) {
             Switch toggle = toggle(setting.label, (Boolean) value);
             toggle.setTag(setting.key);
+            if (setting.key.equals("half_res_bottom")) Sidebar.halvesAt(toggle, draft.resolution);
             toggle.setOnCheckedChangeListener((button, checked) -> {
                 draft.values.put(setting.key, checked);
                 // the two draw in-between pictures in different ways, only one can run
                 String rival = setting.key.equals("frame_generation") ? "interpolate" : setting.key.equals("interpolate") ? "frame_generation" : null;
                 if (checked && rival != null) ((Switch) content.findViewWithTag(rival)).setChecked(false);
             }); content.addView(toggle);
+        } else if (setting.key.equals("button_mapping")) {
+            Switch swap = toggle(setting.label, "xbox".equals(value));
+            swap.setOnCheckedChangeListener((button, checked) -> draft.values.put(setting.key, checked ? "xbox" : "nintendo"));
+            content.addView(swap);
         } else if (setting.choices != null) {
             Button choose = button(setting.label + " · " + label((String) value));
             choose.setOnClickListener(v -> {
-                String[] names = Arrays.stream(setting.choices).map(SettingsDialog::label).toArray(String[]::new), shown = names.clone();
-                for (int i = 0; i < shown.length; i++) if (setting.choices[i].equals(setting.initial)) shown[i] += " (default)";
+                String[] offered = Arrays.stream(setting.choices).filter(c -> !c.equals("one_screen") || oneScreen).toArray(String[]::new);
+                String[] names = Arrays.stream(offered).map(SettingsDialog::label).toArray(String[]::new), shown = names.clone();
+                for (int i = 0; i < shown.length; i++) if (offered[i].equals(setting.initial)) shown[i] += " (default)";
                 AlertDialog choices = new AlertDialog.Builder(activity, p.dialogTheme()).setTitle(setting.label)
-                        .setSingleChoiceItems(shown, Arrays.asList(setting.choices).indexOf(draft.values.get(setting.key)), (d, which) -> {
-                            draft.values.put(setting.key, setting.choices[which]); choose.setText(setting.label + " · " + names[which]); d.dismiss();
+                        .setSingleChoiceItems(shown, Arrays.asList(offered).indexOf(draft.values.get(setting.key)), (d, which) -> {
+                            draft.values.put(setting.key, offered[which]); choose.setText(setting.label + " · " + names[which]); d.dismiss();
                         }).setNegativeButton("Cancel", null).create(); show(choices);
             }); addButton(content, choose);
-        } else if (setting.key.equals("top_width") || setting.key.equals("frame_cap") || setting.key.equals("speed_limit") || setting.key.equals("fast_forward_speed") || setting.key.equals("region") || setting.key.equals("language") || setting.key.equals("frame_generation_multiplier") || setting.key.equals("frame_generation_flow")) {
+        } else if (setting.key.equals("top_width") || setting.key.equals("frame_cap") || setting.key.equals("speed_limit") || setting.key.equals("fast_forward_max") || setting.key.equals("region") || setting.key.equals("language") || setting.key.equals("frame_generation_multiplier") || setting.key.equals("frame_generation_flow")) {
             float[] values; String[] names;
             switch (setting.key) {
                 case "top_width": values = new float[]{400, 426.66666f, 560}; names = new String[]{"Original · 5:3", "16:9", "21:9"}; break;
                 case "frame_cap": values = new float[]{0, 30, 60, 90, 120, 144, 240}; names = new String[]{"Unlimited", "30 FPS", "60 FPS", "90 FPS", "120 FPS", "144 FPS", "240 FPS"}; break;
-                case "fast_forward_speed":
+                case "fast_forward_max": values = new float[]{2, 3}; names = new String[]{"2×", "3×"}; break;
                 case "speed_limit": values = new float[]{0, 100, 150, 200, 300, 400}; names = new String[]{"Unlimited", "Normal · 100%", "1.5× · 150%", "2× · 200%", "3× · 300%", "4× · 400%"}; break;
                 case "frame_generation_multiplier": values = new float[]{2, 4}; names = new String[]{"2×", "4×"}; break;
                 case "frame_generation_flow": values = new float[]{25, 50, 75, 100}; names = new String[]{"25%", "50%", "75%", "100%"}; break;
@@ -447,7 +488,7 @@ final class SettingsDialog {
                 public void onStopTrackingTouch(SeekBar bar) {}
             }); content.addView(slider, new LinearLayout.LayoutParams(-1, -2));
         }
-        content.addView(text(setting.help, true));
+        content.addView(text(setting.key.equals("layout") && oneScreen ? setting.help + " One screen fills it with the top screen and brings the touch screen in when the game uses it: a menu floated over the top screen, both screens side by side on the Bag, Party and other screens of their own, and a battle's buttons over the top screen (Ultra Sun and Ultra Moon float the battle's own touch screen in instead, and Sun shows both screens in battle). Swap screens, the Touch screen button or a controller's L2 shows it at any time; a tap beside it closes it. There L2 no longer slows fast forward: R2 goes round from the fastest speed back to normal." : setting.help, true));
     }
     private static String format(float value) { return String.format(Locale.getDefault(), "%.2f", value); }
     private void numbers(GameSettings draft, Button button, GameSettings.Setting setting, String heading, float[] values, String[] names) {
@@ -457,8 +498,11 @@ final class SettingsDialog {
         String[] shown = names.clone();
         for (int i = 0; i < values.length; i++) if (Math.abs(values[i] - initial) < 0.01f) shown[i] += " (default)";
         AlertDialog choices = new AlertDialog.Builder(activity, p.dialogTheme()).setTitle(heading).setSingleChoiceItems(shown, selected, (d, which) -> {
-            if (setting == null) draft.resolution = (int) values[which];
-            else draft.values.put(setting.key, setting.normalize(values[which]));
+            if (setting == null) {
+                draft.resolution = (int) values[which];
+                View halfBottom = button.getRootView().findViewWithTag("half_res_bottom");
+                if (halfBottom != null) Sidebar.halvesAt((CompoundButton) halfBottom, draft.resolution);
+            } else draft.values.put(setting.key, setting.normalize(values[which]));
             button.setText(heading + " · " + names[which]); d.dismiss();
         }).setNegativeButton("Cancel", null).create(); show(choices);
     }

@@ -35,9 +35,10 @@ impl log::Log for AndroidLog {
             _ => 4,
         }
         .max(priority_floor());
-        if let Ok(message) =
-            std::ffi::CString::new(format!("{}: {}", record.target(), record.args()))
-        {
+        let text = format!("{}: {}", record.target(), record.args());
+        // the flight log keeps every line logcat gets, also on devices whose logd drops all but errors
+        crate::flight::record(&text);
+        if let Ok(message) = std::ffi::CString::new(text) {
             unsafe {
                 ndk_sys::__android_log_write(priority, c"Zakuro".as_ptr(), message.as_ptr());
             }
@@ -56,7 +57,7 @@ fn debug_targets() -> &'static [String] {
     })
 }
 
-/// Development switch: `adb shell setprop debug.zakuro.log_priority 6` (before the game starts) writes every line at
+/// Development switch: `adb shell setprop debug.zakuro.log_priority 6` (before the process starts: the game, or the app for setup) writes every line at
 /// that logcat priority or higher, for devices whose logd keeps only errors (the Retroid Pocket Duo drops info).
 fn priority_floor() -> i32 {
     static FLOOR: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
@@ -90,6 +91,28 @@ pub fn init_log() {
     if system_property(c"debug.zakuro.gpu_times").as_deref() == Some("1") {
         std::env::set_var("ZAKURO_GPU_TIMES", "1");
         log::info!("GPU timing on (debug.zakuro.gpu_times)");
+    }
+    // development switches for the GPU's shading, see ZAKURO_ROBUST and ZAKURO_NO_RAW in zakuro-gpu
+    for (property, variable) in [(c"debug.zakuro.robust", "ZAKURO_ROBUST"), (c"debug.zakuro.no_raw", "ZAKURO_NO_RAW"), (c"debug.zakuro.no_heap", "ZAKURO_NO_HEAP")] {
+        if system_property(property).as_deref() == Some("1") {
+            std::env::set_var(variable, "1");
+            log::warn!("{variable} on ({})", property.to_string_lossy());
+        }
+    }
+    // development switches for the ORAS overrides: debug.zakuro.oras_native60 for ORAS_NATIVE60 and so on
+    for variable in oras_mods::SWITCHES {
+        let property = std::ffi::CString::new(format!("debug.zakuro.{}", variable.to_lowercase())).expect("a property name");
+        if let Some(value) = system_property(&property) {
+            std::env::set_var(variable, &value);
+            log::warn!("{variable}={value} ({})", property.to_string_lossy());
+        }
+    }
+    if system_property(c"debug.zakuro.fresh_pipelines").as_deref() == Some("1") {
+        std::env::set_var("ZAKURO_FRESH_PIPELINES", "1");
+    }
+    if let Some(list) = system_property(c"debug.zakuro.cpu_programs") {
+        std::env::set_var("ZAKURO_CPU_PROGRAMS", &list);
+        log::warn!("the CPU shades programs {list} (debug.zakuro.cpu_programs)");
     }
     std::panic::set_hook(Box::new(|info| log::error!("{info}")));
 }
@@ -348,10 +371,26 @@ pub fn report_frame(app: &AndroidApp, nanos: i64) {
             .map(|_| ())
     });
 }
-pub fn pause_menu(app: &AndroidApp) {
+fn call_activity(app: &AndroidApp, method: &str) {
     let _ = with_activity(app, |env, activity| {
-        env.call_method(activity, "showPauseMenu", "()V", &[])
-            .map(|_| ())
+        env.call_method(activity, method, "()V", &[]).map(|_| ())
+    });
+}
+pub fn pause_menu(app: &AndroidApp) {
+    call_activity(app, "showPauseMenu");
+}
+/// The Quick save hotkey: Game pauses, saves the quick state with its picture and resumes.
+pub fn quick_save(app: &AndroidApp) {
+    call_activity(app, "quickSave");
+}
+/// The Quick load hotkey: Game pauses and asks before it loads the quick state.
+pub fn quick_load(app: &AndroidApp) {
+    call_activity(app, "quickLoad");
+}
+/// The fast-forward level changed: Game shows it in the corner, or nothing at 1.
+pub fn fast_forward(app: &AndroidApp, level: i32) {
+    let _ = with_activity(app, |env, activity| {
+        env.call_method(activity, "updateFastForward", "(I)V", &[JValue::Int(level)]).map(|_| ())
     });
 }
 /// The second display's surface `generation` failed for good (`reason`, shown to the player):

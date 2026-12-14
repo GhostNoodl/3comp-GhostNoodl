@@ -95,8 +95,9 @@ layout(std140, set = 0, binding = 3) uniform Draw {
     // the buffer update and buffer color registers, the alpha test and the
     // texture unit configuration
     uvec4 misc;
-    // per unit the configuration word, the border color and the u scale of a
-    // texture drawn into a squeezed buffer (0 for none)
+    // per unit the configuration word, the border color, the u scale of a
+    // texture drawn into a squeezed buffer (0 for none), and whether the unit
+    // samples a whole buffer straight from its surface (0 for no)
     uvec4 units[3];
     // x, 1 a w-buffer, 2 depth from the fragment's z, y, lighting is on,
     // z and w, the depth map's scale and offset
@@ -163,7 +164,11 @@ vec4 sample_unit(uint unit, vec2 uv) {
     uint wrap_s = (config >> 12) & 7u;
     // precise as the combiners are. the coordinate itself the driver may
     // still interpolate a hair apart from one shader to another
-    precise vec2 st = vec2(uv.x, 1.0 - uv.y);
+    precise vec2 flipped = vec2(uv.x, 1.0 - uv.y);
+    // a unit sampling a whole buffer the GPU drew straight from its surface
+    // (units[unit].w, see Hardware::direct_source), whose rows run bottom
+    // first, reads it unflipped; wrapping commutes with the flip
+    precise vec2 st = units[unit].w != 0u ? uv : flipped;
     // sampled before the border is decided on for each fragment, so that a
     // texture pack's picture picks which of its sizes to draw with from all
     // of a fragment's neighbours
@@ -178,8 +183,8 @@ vec4 sample_unit(uint unit, vec2 uv) {
     } else {
         sampled = texture(texture2, at);
     }
-    bool border_s = (wrap_s & 3u) == 1u && (st.x < 0.0 || st.x >= 1.0);
-    bool border_t = (wrap_t & 3u) == 1u && (st.y < 0.0 || st.y >= 1.0);
+    bool border_s = (wrap_s & 3u) == 1u && (flipped.x < 0.0 || flipped.x >= 1.0);
+    bool border_t = (wrap_t & 3u) == 1u && (flipped.y < 0.0 || flipped.y >= 1.0);
     return border_s || border_t ? unpack_color(units[unit].y) : sampled;
 }
 

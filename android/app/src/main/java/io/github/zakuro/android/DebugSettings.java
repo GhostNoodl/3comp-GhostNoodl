@@ -33,6 +33,7 @@ public final class DebugSettings extends BroadcastReceiver {
             // its progress and result go to logcat ("HD movie import")
             String video = intent.getStringExtra("hdimport");
             if (video != null) {
+                if (!EmblemGames.hasHdMovies(id)) throw new IllegalArgumentException("HD movies are not available for this game.");
                 java.io.File file = new java.io.File(context.getExternalFilesDir(null), "transfer/" + id + "/" + new java.io.File(video).getName());
                 if (!file.isFile()) throw new IllegalArgumentException("no " + file);
                 Context app = context.getApplicationContext(); String game = id;
@@ -54,7 +55,7 @@ public final class DebugSettings extends BroadcastReceiver {
                 Context app = context.getApplicationContext(); String game = id;
                 new Thread(() -> {
                     try (Exalt.Picked picked = target.isDirectory()
-                            ? Exalt.pickFrom(app, game, new FolderSource(), new ImportPlan.Entry(target.getPath(), target.getName(), true, -1), null, new Exalt.Picked(), (bytes, files, name) -> {})
+                            ? Exalt.pickFrom(app, game, new FolderSource(), new ImportPlan.Entry(target.getPath(), target.getName(), true, -1), null, false, new Exalt.Picked(), (bytes, files, name) -> {})
                             : Exalt.pick(app, game, android.net.Uri.fromFile(target), true, (bytes, files, name) -> {})) {
                         if (picked.done != null) { android.util.Log.e("Zakuro", "Texture import: done. " + picked.done); return; }
                         GameImport.TextureImport found = picked.pack;
@@ -64,6 +65,29 @@ public final class DebugSettings extends BroadcastReceiver {
                 }, "exalt-textures").start();
                 setResult(0, "{\"textureimport\":\"" + target + "\"}", null);
                 return;
+            }
+            // --es driverimport <zip>: a Vulkan driver ZIP pushed to transfer/<id>/<zip>, installed and chosen for
+            // the game as Performance settings' "Choose ZIP" does; the ZIP is deleted afterwards
+            String driverZip = intent.getStringExtra("driverimport");
+            if (driverZip != null) {
+                File zip = new File(context.getExternalFilesDir(null), "transfer/" + id + "/" + new File(driverZip).getName());
+                if (!zip.isFile()) throw new IllegalArgumentException("no " + zip);
+                try { Launcher.installDriver(context, id, android.net.Uri.fromFile(zip)); }
+                catch (Exception e) { throw new IllegalArgumentException("driver import failed: " + e.getMessage()); }
+                finally { zip.delete(); }
+            }
+            // --es driverremove <driver id>: deletes an imported driver; a game using it goes back to the system driver
+            String removed = intent.getStringExtra("driverremove");
+            if (removed != null) {
+                if (!removed.matches("[0-9a-fA-F-]{36}")) throw new IllegalArgumentException("driverremove takes an imported driver id");
+                GameSettings current = GameSettings.load(context, id);
+                if (removed.equals(current.driver)) { current = current.copy(); current.driver = ""; current.values.put("custom_driver", false); current.save(context); }
+                File folder = new File(new File(context.getFilesDir(), "drivers"), removed);
+                try (java.util.stream.Stream<java.nio.file.Path> paths = java.nio.file.Files.walk(folder.toPath())) {
+                    for (java.nio.file.Path path : (Iterable<java.nio.file.Path>) paths.sorted(Comparator.reverseOrder())::iterator) {
+                        path.toFile().setWritable(true); java.nio.file.Files.deleteIfExists(path);
+                    }
+                } catch (java.io.IOException e) { throw new IllegalArgumentException("driver removal failed: " + e); }
             }
             GameSettings settings = GameSettings.load(context, id);
             String set = intent.getStringExtra("set");
@@ -103,6 +127,7 @@ public final class DebugSettings extends BroadcastReceiver {
                 if (inUser.isDirectory()) replaceTree(inUser, user, true);
                 if (inStates.isDirectory()) replaceTree(inStates, states, false);
             } else if (direction.equals("movies")) {
+                if (!EmblemGames.hasHdMovies(id)) throw new IllegalArgumentException("HD movies are not available for this game.");
                 File inMovies = new File(outside, "movies");
                 if (!new File(inMovies, "movies.json").isFile()) throw new IllegalArgumentException("no movies.json in " + inMovies);
                 File movies = new File(GameImport.modsDir(GameImport.active(context, id), id), "movies");

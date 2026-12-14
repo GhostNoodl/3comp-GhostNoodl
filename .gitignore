@@ -11,3 +11,7 @@ Lossless.dll
 
 # ExaltDS: the telemetry address and key, kept out of the repository
 /android/exalt/local-res/
+
+# cia3ds-android (update decryption), made by android/cia3ds/fetch.py: it holds 3DS keys; never commit it
+/android/third_party/cia3ds/
+/.scratch/

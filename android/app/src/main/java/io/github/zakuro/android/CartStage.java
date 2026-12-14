@@ -21,6 +21,8 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.nio.ShortBuffer;
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
 
 import javax.microedition.khronos.egl.EGL10;
@@ -29,65 +31,73 @@ import javax.microedition.khronos.egl.EGLDisplay;
 import javax.microedition.khronos.opengles.GL10;
 
 /**
- * The game picker's top screen (ported from the goldenrod-eterna/SinjohDS picker, adapted to 3DS cartridges): the
- * games as cartridges in a row, the chosen one in the middle under a spotlight. Each wears a label made from its own
- * icon and banner (CartArt) and, on its back, its cartridge code. The chosen cart turns and bobs in the light that
- * shines up from the bottom centre of the screen; pointing at another slides the row. When a game is chosen to play
- * ({@link #seat}), its cart turns to the front and drops down off the screen, with a soft click as it goes.
+ * The game picker's grid of cartridges (its lower view): every installed game as a 3D 3DS cartridge standing in its
+ * tile, each wearing a label made from its own icon and banner (CartArt) and its code on the back. The grid
+ * (GameGrid) owns the tiles, the cursor and the input; it tells the stage where the tiles are ({@link #layout}), how
+ * far the pages have slid ({@link #scrollTo}) and which game is chosen ({@link #choose}), and the stage draws a cart
+ * in each tile.
+ *
+ * <p>The carts react to the grid as light physical things: each follows its tile on a spring, so when the pages slide
+ * the carts lag a little behind, lean into the motion and settle with a small sway, the columns a beat apart. The
+ * chosen cart pops forward. The plastic catches light in flat bands, with a dark line where a face
+ * turns away (a rim, not an outline pass: the model's faces are double-sided), and a thin prism glint across the cart
+ * that shifts as it leans and as it moves across the screen, like light refracted through its plastic. When a game is
+ * chosen to play ({@link #seat}) its cart spins once in its place and slides down into a slot that opens in its tile,
+ * with a soft click as it goes in.
  *
  * <p>The cart is one small mesh (about two hundred triangles, made by android/exalt/cart3ds.py from "3DS Cartridge"
  * by SGLilac, CC BY 4.0: assets/licenses/3DS-CARTRIDGE-MODEL.txt) with the model's colour texture, whose sample label
  * and back stamp are painted out; the shader puts each game's label on the sticker and its code on the back. Drawn
- * with OpenGL ES 3 in a view of its own, which renders only while it is attached and visible. The chosen cart is lit
- * from the upper left with a rim of light on the faces that turn away from the eye (Fresnel) and throws a soft shadow
- * down and to the right on the backdrop; the beam of light is one blended shape and the dust in it a few
- * dozen points. The stage is see-through: it is drawn over the picker's ground (the game's blurred backdrop, Glass),
- * its shadow darkening what is under it and its light adding to it. An app built without the asset has no stage ({@link #create} returns null). The click is made here
- * from a few decaying tones and a burst of noise: no sound file.
+ * with OpenGL ES 3 in a see-through surface over the grid's tiles (the tiles' glass, names and the cursor show around
+ * the carts; nothing may be drawn over them), only while something moves: a settled grid costs nothing per frame. An
+ * app built without the asset has no stage ({@link #create} returns null) and the grid shows flat tiles. The click is
+ * made here from a few decaying tones and a burst of noise: no sound file.
  */
 final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
     private static final String TAG = "EmblemDS";
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final String MESH_ASSET = "cart/cart3ds.mesh", BODY_ASSET = "cart/body.png";
     private static final int MESH_MAGIC = 0x33545243; // "CRT3"
     private static final int MESH_HEADER_BYTES = 12 + 8 * 4; // magic, counts, the label and back rectangles
     private static final int VERTEX_FLOATS = 8; // position, normal, texture uv
+    private static final int[] ATTRIBUTE_SIZES = {3, 3, 2};
     private static final int MAX_MESH_BYTES = 1 << 20;
 
-    // The camera: 30 degrees tall, far enough that the cart (1 unit tall) is under half the screen's height
-    private static final float FOV_DEGREES = 30f;
-    private static final float CAMERA_DISTANCE = 4.6f;
+    // The camera: a narrow view from far enough that the tiles' pixels map onto the carts' plane almost flatly
+    private static final float FOV_DEGREES = 22f;
+    private static final float CAMERA_DISTANCE = 6f;
     private static final float HALF_HEIGHT = CAMERA_DISTANCE * (float) Math.tan(Math.toRadians(FOV_DEGREES / 2));
 
-    // Seating: when a game is chosen to play, its cart turns to face the front and drops down off the bottom of the
-    // screen, faster as it goes. In seconds from its start: the turn, and the drop, which ends with the cart out of
-    // sight (the click is there: it has gone into the console).
-    private static final float SEAT_TURN = 0.14f;
-    private static final float SEAT_DROP_END = 0.42f;
-    private static final float SEAT_CLICK_AT = SEAT_DROP_END;
-    /** When the stage says the cart is gone (seat's callback): a moment after it left. */
-    private static final float SEAT_DONE = 0.48f;
-    /** The stage's start: the light comes on, and the chosen cart's turn gets up to speed, over these seconds. */
-    private static final float LIGHT_ON = 0.5f;
-    private static final float SPIN_UP = 0.8f;
-    private static final float SPIN_DEGREES_PER_SECOND = 55f;
-    private static final float BOB_HEIGHT = 0.035f;
-    private static final float BOB_SECONDS = 3.4f;
+    /** A cart fills at most this share of its tile's height (above the name, when the tile shows one) and width. */
+    private static final float CART_FILL_HEIGHT = 0.84f, CART_FILL_WIDTH = 0.80f;
+    private static final float MINI_SCALE = 0.72f, MINI_POP = 0.45f, MINI_STAGGER = 0.35f;
+    private static final float HOVER_OFFSET = 0.17f, HOVER_SCALE = 0.6f;
 
-    /** Gone: the cart's centre this far down, so the whole cart (1 unit tall) and its shadow are below the screen. */
-    private static final float GONE_Y = -HALF_HEIGHT - 0.85f;
-    private static final float REST_Y = 0.08f;
+    // The springs (per second): how a cart follows its tile, and how the chosen one pops forward. Each column follows
+    // a little more loosely than the one before, so a sliding page comes in as a ripple.
+    private static final float FOLLOW_STIFFNESS = 150f, FOLLOW_DAMPING_RATIO = 0.5f, COLUMN_LOOSENESS = 0.14f;
+    private static final float POP_STIFFNESS = 260f, POP_DAMPING_RATIO = 0.42f;
+    /** A cart leans this many degrees per tile width a second it moves, at most MAX_LEAN_DEGREES. */
+    private static final float LEAN_PER_SPEED = 9f, MAX_LEAN_DEGREES = 32f;
+    /** At rest a cart stands turned a little to the left, its top tipped toward the eye: it reads as a solid thing, not a card. */
+    private static final float REST_TURN_DEGREES = -18f, REST_TIP_DEGREES = 8f;
+    /** The chosen cart: this much nearer (in cart heights) and bigger, leaning back this much. */
+    private static final float POP_NEARER = 0.35f, POP_BIGGER = 0.07f, POP_LEAN_BACK_DEGREES = 9f;
+    /** Below this (in tile widths), a spring has settled; when all have, the stage stops drawing. */
+    private static final float SETTLED = 0.0006f;
+    private static final float MAX_STEP_SECONDS = 1f / 30f;
+    private static final int DROP_GAP_MS = 45, SWEEP_MS = 500;
 
-    // The row: the carts beside the chosen one are smaller, further back, dimmer and face the front
-    private static final float ROW_SPACING = 1.42f;
-    private static final float SIDE_SCALE = 0.70f;
-    private static final float SIDE_BACK = 0.55f;
-    private static final float SIDE_Y = -0.02f;
-    private static final float SIDE_BRIGHTNESS = 0.34f;
-    private static final float SIDE_TURN_DEGREES = 20f;
-    /** How fast the row follows a new choice, and a cart new to the row slides in (per second, exponential). */
-    private static final float SLIDE_RATE = 9f;
-    private static final float APPEAR_RATE = 5f;
-    private static final float APPEAR_FROM = 2.6f;
+    // Seating: the cart spins once in its place, rising a little, then slides down into the slot that opened in its
+    // tile (seconds from the start). The click is when it is in; the stage says so (seat's callback) a moment later.
+    private static final float SEAT_SPIN = 0.42f, SEAT_RISE = 0.08f;
+    private static final float SEAT_DROP = 0.22f;
+    private static final float SEAT_CLICK_AT = SEAT_SPIN + SEAT_DROP;
+    private static final float SEAT_DONE = SEAT_CLICK_AT + 0.08f, SLOT_CLOSE = 0.12f;
+    /** The slot: at the cart's foot (this share of its height above its bottom), a little wider than the cart. */
+    private static final float SLOT_FROM_BOTTOM = 0.04f, SLOT_WIDTH = 1.12f, SLOT_THICKNESS = 0.035f;
+    /** The other carts while one is seated: dimmed to this. */
+    private static final float SEATED_OTHERS = 0.45f;
 
     private static final String VERTEX_SHADER =
         "uniform mat4 uProjection;\n"
@@ -98,16 +108,20 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
         + "varying vec3 vNormal;\n"
         + "varying vec2 vUv;\n"
         + "varying vec3 vView;\n"
+        + "varying vec3 vLocal;\n"
         + "void main() {\n"
         + "  vec4 world = uModel * vec4(aPosition, 1.0);\n"
         + "  vNormal = mat3(uModel) * aNormal;\n"
         + "  vUv = aUv;\n"
         + "  vView = -world.xyz;\n"
+        + "  vLocal = aPosition;\n"
         + "  gl_Position = uProjection * world;\n"
         + "}\n";
 
-    // The model's faces are double-sided: light the side that faces the camera. The label goes where the body's texture
-    // has its (blank) sticker, which is lighter than the plastic, so the sticker's cut corner stays plastic.
+    // The model's faces are double-sided: light the side that faces the camera. The label goes
+    // where the body's texture has its (blank) sticker, which is lighter than the plastic, so the sticker's cut
+    // corner stays plastic. uGlint moves the prism glint along the cart (with its lean and its place on screen),
+    // uShine sets how bright the glint is.
     private static final String FRAGMENT_SHADER =
         "precision mediump float;\n"
         + "uniform sampler2D uBody;\n"
@@ -115,37 +129,52 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
         + "uniform sampler2D uBack;\n"
         + "uniform vec4 uLabelRect;\n"
         + "uniform vec4 uBackRect;\n"
+        + "const int BANDS = 3;\n"
+        + "const float EDGE_STRENGTH = 0.84;\n"
+        + "const float GLINT_LEVEL = 0.16;\n"
         + "uniform float uBrightness;\n"
-        + "uniform float uUplight;\n"
+        + "uniform float uOpacity;\n"
+        + "uniform float uGlint;\n"
+        + "uniform float uSweep;\n"
+        + "uniform float uShine;\n"
         + "varying vec3 vNormal;\n"
         + "varying vec2 vUv;\n"
         + "varying vec3 vView;\n"
+        + "varying vec3 vLocal;\n"
         + "void main() {\n"
         + "  vec3 normal = normalize(vNormal);\n"
         + "  vec3 view = normalize(vView);\n"
         + "  if (dot(normal, view) < 0.0) normal = -normal;\n"
-        + "  vec3 light = normalize(vec3(0.35, 0.65, 0.70));\n"
+        + "  vec3 light = normalize(vec3(-0.45, 0.60, 0.66));\n"
         + "  vec3 base = texture2D(uBody, vUv).rgb;\n"
+        + "  float diffuse = max(dot(normal, light), 0.0);\n"
+        + "  float level = 0.0;\n"
+        + "  for (int i = 1; i < BANDS; ++i) {\n"
+        + "    float edge = (float(i) - 0.5) / float(BANDS - 1);\n"
+        + "    level += smoothstep(edge - 0.04, edge + 0.04, diffuse);\n"
+        + "  }\n"
+        + "  float shade = 0.66 + 0.34 * level / float(BANDS - 1);\n"
+        + "  float facing = max(dot(normal, view), 0.0);\n"
+        + "  float ink = 1.0 - smoothstep(0.25, 0.30, facing);\n"
+        + "  float d = fract((vLocal.x * 0.9 + vLocal.y * 0.55) * 1.2 + uGlint) - 0.5;\n"
+        + "  vec3 prism = 1.0 - smoothstep(vec3(0.006), vec3(0.025), abs(vec3(d) + vec3(-0.012, 0.0, 0.012)));\n"
+        + "  float band = abs(vLocal.x - 0.38 * vLocal.y + 0.69 - uSweep);\n"
+        + "  vec3 lit = base * shade + prism * (GLINT_LEVEL * uShine * facing);\n"
+        + "  lit += (1.0 - smoothstep(0.0, 0.075, band)) * vec3(0.11, 0.13, 0.16);\n"
+        + "  lit *= 1.0 - EDGE_STRENGTH * ink;\n"
+        // Composite the printed art last so the plastic's lighting never washes it out.
         + "  vec2 l = (vUv - uLabelRect.xy) / (uLabelRect.zw - uLabelRect.xy);\n"
         + "  if (l.x >= 0.0 && l.y >= 0.0 && l.x <= 1.0 && l.y <= 1.0) {\n"
         + "    float sticker = smoothstep(0.82, 0.88, base.g);\n"
-        + "    base = mix(base, texture2D(uLabel, l).rgb, sticker);\n"
+        + "    lit = mix(lit, texture2D(uLabel, l).rgb, sticker);\n"
         + "  }\n"
         + "  vec2 b = (vUv - uBackRect.xy) / (uBackRect.zw - uBackRect.xy);\n"
         + "  if (b.x >= 0.0 && b.y >= 0.0 && b.x <= 1.0 && b.y <= 1.0) {\n"
         // The back's code over the plastic (the texture's colours come multiplied by their alpha)
         + "    vec4 text = texture2D(uBack, b);\n"
-        + "    base = base * (1.0 - text.a) + text.rgb;\n"
+        + "    lit = lit * (1.0 - text.a) + text.rgb;\n"
         + "  }\n"
-        + "  float diffuse = max(dot(normal, light), 0.0);\n"
-        + "  float shine = pow(max(dot(normal, normalize(light + view)), 0.0), 24.0);\n"
-        // Fresnel: a face seen at a grazing angle reflects more of the (cool) light around it
-        + "  float rim = pow(1.0 - max(dot(normal, view), 0.0), 3.0);\n"
-        // The beam's light, from below and in front: warm, and only on the chosen cart (uUplight)
-        + "  float uplight = max(dot(normal, normalize(vec3(0.0, -0.80, 0.60))), 0.0);\n"
-        + "  vec3 lit = base * (0.50 + 0.72 * diffuse) + vec3(0.20) * shine + vec3(0.42, 0.50, 0.66) * rim * 0.7\n"
-        + "      + base * vec3(1.0, 0.93, 0.80) * (0.55 * uplight * uUplight);\n"
-        + "  gl_FragColor = vec4(lit * uBrightness, 1.0);\n"
+        + "  gl_FragColor = vec4(lit * uBrightness * uOpacity, uOpacity);\n"
         + "}\n";
 
     private static final String FLAT_FRAGMENT_SHADER =
@@ -153,7 +182,7 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
         + "uniform vec4 uColor;\n"
         + "void main() { gl_FragColor = uColor; }\n";
     // All of the shadow at one depth, at the back: a pixel it covers once is not drawn again (the depth test), so
-    // overlapping faces and copies never darken it twice
+    // overlapping faces, copies and carts never darken it twice
     private static final String SHADOW_VERTEX_SHADER =
         "uniform mat4 uProjection;\n"
         + "uniform mat4 uModel;\n"
@@ -163,83 +192,19 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
         + "  gl_Position.z = 0.9999 * gl_Position.w;\n"
         + "}\n";
 
-    // The shadow: the cart's outline on the backdrop behind it, down and to the right of the cart (the light is at the
-    // upper left). Its soft edge is a ring of lighter copies around the dark one, drawn after it: each pixel takes
-    // the first copy that covers it (the shader's single depth), so overlapping faces and copies never darken it twice.
-    private static final float SHADOW_RIGHT = 0.17f;
-    private static final float SHADOW_DOWN = 0.15f;
-    private static final float SHADOW_BEHIND = 0.9f;
-    private static final float SHADOW_BLUR = 0.035f;
+    // The shadow: the cart's outline on the tile behind it, down and to the right of the cart (the light is at the
+    // upper left), a ring of lighter copies round a dark one for a soft edge. In cart heights.
+    private static final float SHADOW_RIGHT = 0.09f;
+    private static final float SHADOW_DOWN = 0.07f;
+    private static final float SHADOW_BEHIND = 0.6f;
+    private static final float SHADOW_BLUR = 0.025f;
     private static final int SHADOW_RING = 8;
-    private static final float SHADOW_CORE = 0.52f; // of the backdrop's brightness
-    private static final float SHADOW_EDGE = 0.80f;
+    private static final float SHADOW_CORE = 0.62f; // of the tile's brightness
+    private static final float SHADOW_EDGE = 0.86f;
 
-    // The light: it shines up from the screen's bottom edge onto the chosen cart, as light scattered in the air (one
-    // shape, added to the picture: a little wider than a cart where it starts and only a little wider at its end,
-    // brightest at its start and along its axis, with slow faint streaks). aPosition: across the beam (-1..1) and
-    // along it (0 at the bottom edge, 1 at its end). Widths are in halves of the screen's height, so the beam keeps
-    // its shape on any screen. BEAM_TOP is where it starts (the bottom edge), BEAM_BOTTOM where it ends.
-    private static final float BEAM_START_HALF_WIDTH = 0.62f; // in the scene's units: the cart is 1 wide
-    private static final float BEAM_TOP = -1f;
-    private static final float BEAM_BOTTOM = 0.86f;
-    private static final float BEAM_TOP_HALF_WIDTH = BEAM_START_HALF_WIDTH / HALF_HEIGHT;
-    private static final float BEAM_BOTTOM_HALF_WIDTH = BEAM_TOP_HALF_WIDTH * 1.22f;
-    private static final String BEAM_VERTEX_SHADER =
-        "uniform float uAspect;\n"
-        + "attribute vec2 aPosition;\n"
-        + "varying vec2 vBeam;\n"
-        + "void main() {\n"
-        + "  vBeam = aPosition;\n"
-        + "  float halfWidth = mix(" + BEAM_TOP_HALF_WIDTH + ", " + BEAM_BOTTOM_HALF_WIDTH + ", aPosition.y);\n"
-        + "  gl_Position = vec4(aPosition.x * halfWidth / uAspect,\n"
-        + "      mix(" + BEAM_TOP + ", " + BEAM_BOTTOM + ", aPosition.y), 0.0, 1.0);\n"
-        + "}\n";
-    private static final String BEAM_FRAGMENT_SHADER =
-        "precision mediump float;\n"
-        + "uniform float uTime;\n"
-        + "uniform float uStrength;\n"
-        + "varying vec2 vBeam;\n"
-        + "void main() {\n"
-        + "  float across = 1.0 - abs(vBeam.x);\n"
-        + "  float core = across * across * (3.0 - 2.0 * across);\n"
-        + "  float streaks = 0.90 + 0.10 * sin(vBeam.x * 23.0 + uTime * 0.35) * sin(vBeam.x * 9.0 - uTime * 0.21);\n"
-        + "  float along = (1.0 - vBeam.y) * (1.0 - 0.55 * vBeam.y);\n"
-        // light only (alpha 0): added to what is under the stage
-        + "  gl_FragColor = vec4(vec3(1.0, 0.95, 0.84) * (0.21 * core * streaks * along * uStrength), 0.0);\n"
-        + "}\n";
-
-    // Dust in the beam: a few points that rise slowly from the bottom edge and catch the light now and then. aSeed: two places and a
-    // phase, each 0..1.
-    private static final int DUST_COUNT = 26;
-    private static final String DUST_VERTEX_SHADER =
-        "uniform float uAspect;\n"
-        + "uniform float uTime;\n"
-        + "uniform float uStrength;\n"
-        + "uniform float uPixels;\n"
-        + "attribute vec3 aSeed;\n"
-        + "varying float vGlow;\n"
-        + "void main() {\n"
-        + "  float along = fract(aSeed.y + uTime * (0.006 + 0.010 * aSeed.z));\n" // 0 at the bottom edge, 1 at the beam's end
-        + "  float halfWidth = mix(" + BEAM_TOP_HALF_WIDTH + ", " + BEAM_BOTTOM_HALF_WIDTH + ", along) * 0.8;\n"
-        + "  float across = (aSeed.x * 2.0 - 1.0) + 0.10 * sin(uTime * (0.11 + 0.2 * aSeed.z) + aSeed.z * 40.0);\n"
-        + "  gl_Position = vec4(across * halfWidth / uAspect,\n"
-        + "      mix(" + BEAM_TOP + ", " + BEAM_BOTTOM + ", along), 0.0, 1.0);\n"
-        + "  float twinkle = pow(0.5 + 0.5 * sin(uTime * (0.6 + 1.1 * aSeed.z) + aSeed.x * 50.0), 6.0);\n"
-        + "  float inside = (1.0 - abs(across)) * smoothstep(0.0, 0.08, along) * (1.0 - along);\n"
-        + "  vGlow = (0.10 + 0.90 * twinkle) * inside * uStrength;\n"
-        + "  gl_PointSize = uPixels * (1.4 + 2.2 * aSeed.z);\n"
-        + "}\n";
-    private static final String DUST_FRAGMENT_SHADER =
-        "precision mediump float;\n"
-        + "varying float vGlow;\n"
-        + "void main() {\n"
-        + "  float soft = 1.0 - smoothstep(0.1, 0.5, length(gl_PointCoord - vec2(0.5)));\n"
-        + "  gl_FragColor = vec4(vec3(1.0, 0.96, 0.86) * (0.55 * vGlow * soft), 0.0);\n"
-        + "}\n";
-
-    /** A cart for the row: what the picker shows for one game. */
+    /** A cart for the grid: what the picker shows for one tile. */
     static final class Card {
-        /** Tells a cart from the others across changes of the row (its game), so it keeps its place. */
+        /** Tells a cart from the others across changes of the grid (its game), so it keeps its place and motion. */
         final String key;
         final Bitmap label;
         final Bitmap back;
@@ -251,7 +216,19 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
         }
     }
 
-    /** A cart in the row. Made on the main thread; its place, turn and textures are the GL thread's. */
+    /** Where the grid's tiles are, in the stage's pixels (the stage covers the grid's page exactly). */
+    static final class Layout {
+        final int width, height, size;
+        final float cellWidth, cellHeight, gap, nameHeight;
+
+        /** nameHeight: the room at the bottom of a tile that its name takes (0: no names). */
+        Layout(int width, int height, int size, float cellWidth, float cellHeight, float gap, float nameHeight) {
+            this.width = width; this.height = height; this.size = size;
+            this.cellWidth = cellWidth; this.cellHeight = cellHeight; this.gap = gap; this.nameHeight = nameHeight;
+        }
+    }
+
+    /** A cart in the grid. Made on the main thread; its motion and textures are the GL thread's. */
     private static final class Slot {
         final Card card;
 
@@ -259,23 +236,48 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
         int labelTexture;
         int backTexture;
         int textureGeneration = -1;
-        /** 0 when new to the row, 1 once it has slid in. */
-        float appear;
-        float angle;
+        boolean placed, dropping, waiting;
+        /** Where the cart is across and up (the scene's units) and how fast it goes, on its spring to its tile. */
+        float x, y, vx, vy;
+        /** How far it has popped forward (0..1, overshooting a little) and how fast. */
+        float pop, popSpeed;
+        float lean, height, opacity = 1f;
+        float fromX, fromY, fromHeight, fromPop;
 
         Slot(Card card) {
             this.card = card;
         }
     }
 
-    /** The row as the main thread last set it: never changed, replaced whole. */
-    private static final class Row {
-        final Slot[] slots;
-        final int chosen;
+    /** A slot keeps its springs and textures when its place changes, including into and out of a folder. */
+    private static final class Place {
+        final Slot slot;
+        final int tile, member, count; // count zero for a full-size cart
 
-        Row(Slot[] slots, int chosen) {
-            this.slots = slots;
-            this.chosen = chosen;
+        Place(Slot slot, int tile, int member, int count) {
+            this.slot = slot; this.tile = tile; this.member = member; this.count = count;
+        }
+    }
+
+    private static final class Grid {
+        final Place[] places;
+        final int chosen, hovering;
+        // During a zoom the departing carts follow the destination's carts in the array.
+        final Grid destination;
+        final int pivot;
+        final boolean opening;
+        volatile float progress;
+        volatile boolean snap;
+        boolean first = true; // GL thread only
+
+        Grid(Place[] places, int chosen, int hovering) {
+            this.places = places; this.chosen = chosen; this.hovering = hovering;
+            destination = null; pivot = -1; opening = false;
+        }
+
+        Grid(Grid destination, Place[] places, int pivot, boolean opening) {
+            this.destination = destination; this.places = places; this.pivot = pivot; this.opening = opening;
+            chosen = destination.chosen; hovering = -1;
         }
     }
 
@@ -286,40 +288,48 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
     /** The sticker's and the back code's rectangles in the body's texture: u0 v0 u1 v1. */
     private final float[] labelRect = new float[4];
     private final float[] backRect = new float[4];
-    private final Handler main = new Handler(Looper.getMainLooper());
+    /** The model's centre, and its width over its height. */
+    private final float centreX, centreY, modelAspect;
 
     // Shared with the GL thread
-    private volatile Row row = new Row(new Slot[0], 0);
+    private volatile Grid grid = new Grid(new Place[0], 0, -1);
+    private volatile Layout layout;
+    /** How far the pages have slid: 1 is one page to the left. */
+    private volatile float scroll;
+    private volatile boolean ready;
+    private volatile long lastChoiceMs;
+    private volatile long sweepStartMs;
+    private volatile float bumpX, bumpY;
     /** A seating was asked for (seat): it starts with the next frame drawn. */
     private volatile boolean seatWanted;
     private volatile Runnable whenSeated;
     /** A seating is to be undone (unseat): the cart is back in its place with the next frame. */
     private volatile boolean unseatWanted;
+    private volatile boolean paused, released;
 
     // GL thread only
+    private boolean entered;
+    private long dropStartMs;
+    private int sweepLocation, opacityLocation;
     private int program;
+    private int projectionLocation, modelLocation, brightnessLocation, glintLocation, shineLocation;
+    private int labelRectLocation, backRectLocation;
+    private final int[] attributes = new int[ATTRIBUTE_SIZES.length];
     private int shadowProgram;
-    private int beamProgram;
-    private int dustProgram;
+    private int shadowProjection, shadowPose, shadowColor, shadowPosition;
+    private final int[] textureNames = new int[2];
     /** Counts GL contexts: a texture made in an earlier one is gone. */
     private int generation;
     private int bodyTexture;
     private float aspect = 1f;
-    private int heightPixels = 1;
     private final float[] projection = new float[16];
     private final float[] model = new float[16];
     private final float[] shadowModel = new float[16];
     private final float[] scratch = new float[16];
     private final FloatBuffer quad = ByteBuffer.allocateDirect(8 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
-    private final FloatBuffer dust;
-    /** The row's place: the index (between two while it slides) at the screen's centre. */
-    private float centre;
     private long lastFrameMs;
-    /** When the first frame was drawn (0 before it): the stage's clock. */
-    private long stageStartMs;
-    /** When the chosen cart's seating started (0: it is not being seated), and the turn it had then. */
+    /** When the chosen cart's seating started (0: it is not being seated). */
     private long seatStartMs;
-    private float seatFromAngle;
     private boolean clickDue;
 
     /** A stage, or null when the app has no cart model (or it can't be read). */
@@ -337,21 +347,11 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
             }
             mesh = ByteBuffer.wrap(bytes.toByteArray()).order(ByteOrder.LITTLE_ENDIAN);
         } catch (IOException e) {
-            Log.i(TAG, "No cart model (" + e + "): no cart on the top screen");
+            Log.i(TAG, "No cart model (" + e + "): the grid shows flat tiles");
             return null;
         }
         if (mesh.capacity() < MESH_HEADER_BYTES || mesh.getInt(0) != MESH_MAGIC) {
             Log.w(TAG, "The cart model is not a mesh this build reads");
-            return null;
-        }
-        Bitmap body;
-        try (InputStream in = context.getAssets().open(BODY_ASSET)) {
-            body = android.graphics.BitmapFactory.decodeStream(in);
-        } catch (IOException e) {
-            body = null;
-        }
-        if (body == null) {
-            Log.w(TAG, "No cart texture: no cart on the top screen");
             return null;
         }
         float[] rects = new float[8];
@@ -380,6 +380,17 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
             }
             indices.put((short) index);
         }
+        Bitmap body;
+        try (InputStream in = context.getAssets().open(BODY_ASSET)) {
+            body = android.graphics.BitmapFactory.decodeStream(in);
+        } catch (IOException e) {
+            Log.w(TAG, "No cart texture: the grid shows flat tiles", e);
+            return null;
+        }
+        if (body == null) {
+            Log.w(TAG, "No cart texture: the grid shows flat tiles");
+            return null;
+        }
         return new CartStage(context, vertices, indices, indexCount, body, rects);
     }
 
@@ -391,21 +402,22 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
         this.vertices = vertices;
         this.indices = indices;
         this.indexCount = indexCount;
-        // The dust's places: fixed, from a small generator (the same dust every time)
-        dust = ByteBuffer.allocateDirect(DUST_COUNT * 3 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
-        int random = 0x1F2E3D4C;
-        for (int i = 0; i < DUST_COUNT * 3; i++) {
-            random = random * 1664525 + 1013904223;
-            dust.put((random >>> 8) / (float) (1 << 24));
+        // The model's bounds: its centre goes in the middle of its tile, its shape decides how big it can be there
+        float minX = Float.MAX_VALUE, maxX = -Float.MAX_VALUE, minY = Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
+        for (int v = 0; v < vertices.capacity() / VERTEX_FLOATS; v++) {
+            float x = vertices.get(v * VERTEX_FLOATS), y = vertices.get(v * VERTEX_FLOATS + 1);
+            minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y);
         }
+        centreX = (minX + maxX) / 2f;
+        centreY = (minY + maxY) / 2f;
+        modelAspect = (maxX - minX) / Math.max(1e-3f, maxY - minY);
         setEGLContextClientVersion(3); // the app needs OpenGL ES 3.2 anyway (the manifest)
         setEGLConfigChooser(CartStage::chooseConfig);
-        // see-through, over the window: the picker's ground shows where nothing is drawn (the view must not be
-        // overlapped by others, which would be under it)
+        // see-through, over the window: the tiles show where nothing is drawn (no view may be drawn over the stage)
         getHolder().setFormat(android.graphics.PixelFormat.TRANSLUCENT);
         setZOrderOnTop(true);
         setRenderer(this);
-        setRenderMode(RENDERMODE_CONTINUOUSLY);
+        setRenderMode(RENDERMODE_WHEN_DIRTY);
     }
 
     /** Smooth edges (4 samples) where the device has them, else a plain 8-bit config; with alpha and a depth buffer. */
@@ -433,63 +445,147 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
     }
 
     /**
-     * The games in the row, left to right, and which is chosen. A game that was already there keeps its cart where
-     * it is (the row slides to its new place); a new one slides in.
+     * The grid's carts, in its order, and which is chosen. A game that was already there keeps its cart and its
+     * motion; a new one stands in its tile.
      */
-    void setCarts(List<Card> cards, int chosen) {
-        Row old = row;
-        Slot[] slots = new Slot[cards.size()];
-        for (int i = 0; i < slots.length; i++) {
-            Card card = cards.get(i);
-            Slot kept = null;
-            for (Slot slot : old.slots) {
-                if (slot.card.key.equals(card.key) && slot.card.label == card.label) {
-                    kept = slot;
-                }
-            }
-            slots[i] = kept != null ? kept : new Slot(card);
-        }
-        row = new Row(slots, Math.max(0, Math.min(chosen, slots.length - 1)));
-        // The carts that left: their textures go, on the GL thread, if its context is still the one that made them
-        for (Slot slot : old.slots) {
-            boolean stays = false;
-            for (Slot kept : slots) {
-                stays |= kept == slot;
-            }
-            if (!stays) {
-                queueEvent(() -> {
-                    if (slot.textureGeneration == generation) {
-                        GLES20.glDeleteTextures(2, new int[] {slot.labelTexture, slot.backTexture}, 0);
-                    }
-                    slot.textureGeneration = -1;
-                });
+    void setCarts(List<GameGrid.Item> items, int chosen, int hovering, int pivot, boolean opening) {
+        if (released) return;
+        IdentityHashMap<Card, Slot> old = new IdentityHashMap<>();
+        for (Place place : grid.places) old.put(place.slot.card, place.slot);
+        List<Place> places = new ArrayList<>();
+        for (int i = 0; i < items.size(); i++) {
+            GameGrid.Item tile = items.get(i);
+            int count = tile.members == null ? 0 : tile.members.size();
+            for (int j = 0; j < Math.max(1, count); j++) {
+                Card card = count == 0 ? tile.card : tile.members.get(j).card;
+                Slot kept = old.remove(card);
+                places.add(new Place(kept != null ? kept : new Slot(card), i, j, count));
             }
         }
+        Grid next = new Grid(places.toArray(new Place[0]), chosen, hovering);
+        // A rebuild can reach us before the GL thread has drawn the end of the zoom.
+        next.snap = pivot >= 0 || grid.snap;
+        if (pivot >= 0) {
+            for (Place place : grid.places) if (old.containsKey(place.slot.card)) places.add(place);
+            grid = new Grid(next, places.toArray(new Place[0]), pivot, opening);
+        } else {
+            grid = next;
+            for (Slot slot : old.values()) retire(slot);
+        }
+        requestFrame();
     }
 
-    /** Another cart of the row is chosen: the row slides to it. */
+    void zoom(float progress) {
+        grid.progress = progress;
+        requestFrame();
+    }
+
+    void finishZoom() {
+        Grid current = grid;
+        if (current.destination == null) return;
+        grid = current.destination;
+        for (int i = grid.places.length; i < current.places.length; i++) retire(current.places[i].slot);
+        requestFrame();
+    }
+
+    private void retire(Slot slot) {
+        // Only the GL context which made these textures can delete them.
+        queueEvent(() -> {
+            if (!paused && slot.textureGeneration == generation) {
+                textureNames[0] = slot.labelTexture;
+                textureNames[1] = slot.backTexture;
+                GLES20.glDeleteTextures(2, textureNames, 0);
+            }
+            slot.textureGeneration = -1;
+        });
+    }
+
+    /** Where the tiles are now (the grid was laid out again, or its size changed). */
+    void layout(Layout next) {
+        layout = next;
+        requestFrame();
+    }
+
+    /** The pages have slid to here (1: one page to the left); the carts follow on their springs. */
+    void scrollTo(float pages) {
+        if (pages == scroll) return;
+        scroll = pages;
+        requestFrame();
+    }
+
+    void enter() {
+        if (ready) return;
+        ready = true;
+        requestFrame();
+    }
+
+    void bump(float x, float y) {
+        bumpX = x; bumpY = y;
+        requestFrame();
+    }
+
+    /** Another cart is chosen: it pops forward, the last one settles back. */
     void choose(int index) {
-        Row current = row;
-        if (index >= 0 && index < current.slots.length && index != current.chosen) {
-            row = new Row(current.slots, index);
+        Grid current = grid;
+        if (index >= 0 && index < current.places.length && index != current.chosen) {
+            long now = SystemClock.uptimeMillis();
+            float scale = Glass.motionScale();
+            sweepStartMs = scale > 0f && now - lastChoiceMs >= SWEEP_MS * scale ? now : 0;
+            lastChoiceMs = now;
+            Grid next = new Grid(current.places, index, -1);
+            // A choice made before the frame after a zoom must not turn its landing into a spring from elsewhere.
+            next.snap = current.snap;
+            grid = next;
+            requestFrame();
         }
     }
 
     /**
-     * The chosen game is to be played: its cart turns to face the front and drops down off the screen, with a soft
-     * click as it leaves. whenSeated runs on the main thread once it is gone (about half a second later), only if the
-     * stage is drawing; a caller that must go on regardless keeps a timer of its own.
+     * The chosen game is to be played: its cart spins once in its place and slides down into its slot, with a soft
+     * click as it goes in. whenSeated runs on the main thread once it is in (about two thirds of a second later),
+     * only if the stage is drawing; a caller that must go on regardless keeps a timer of its own.
      */
     void seat(Runnable whenSeated) {
+        if (released) return;
         this.whenSeated = whenSeated;
         seatWanted = true;
+        requestFrame();
     }
 
-    /** The game did not start after all: the chosen cart is back in its place, floating in the light. */
+    /** The game did not start after all: the cart is back in its place. */
     void unseat() {
         whenSeated = null;
         seatWanted = false;
         unseatWanted = true;
+        requestFrame();
+    }
+
+    private void requestFrame() {
+        if (!paused && !released) requestRender();
+    }
+
+    void pause() {
+        if (paused) return;
+        paused = true;
+        sweepStartMs = 0;
+        onPause();
+        dropStartMs = 0;
+        lastFrameMs = 0;
+    }
+
+    boolean isPaused() { return paused; }
+
+    void resume() {
+        if (released || !paused) return;
+        paused = false;
+        onResume();
+        requestFrame();
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        if (paused) onPause(); // GLSurfaceView can start a new thread on reattach
     }
 
     /**
@@ -497,22 +593,48 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
      * carts' labels, so nothing of the picker is held while the game runs.
      */
     void release() {
-        row = new Row(new Slot[0], 0);
+        if (released) return;
+        released = true;
+        grid = new Grid(new Place[0], 0, -1);
         whenSeated = null;
-        onPause();
+        pause();
+        body.recycle();
     }
 
     // --- drawing (GL thread) ----------------------------------------------------------------------
 
     @Override
     public void onSurfaceCreated(GL10 unused, EGLConfig config) {
-        // A new context: the textures of the last one are gone with it
+        if (released) return;
+        // A new context: the textures and program locations of the last one are gone with it
         generation++;
-        bodyTexture = texture(body);
         program = link(VERTEX_SHADER, FRAGMENT_SHADER);
         shadowProgram = link(SHADOW_VERTEX_SHADER, FLAT_FRAGMENT_SHADER);
-        beamProgram = link(BEAM_VERTEX_SHADER, BEAM_FRAGMENT_SHADER);
-        dustProgram = link(DUST_VERTEX_SHADER, DUST_FRAGMENT_SHADER);
+        if (program == 0 || shadowProgram == 0) return;
+
+        projectionLocation = GLES20.glGetUniformLocation(program, "uProjection");
+        modelLocation = GLES20.glGetUniformLocation(program, "uModel");
+        brightnessLocation = GLES20.glGetUniformLocation(program, "uBrightness");
+        glintLocation = GLES20.glGetUniformLocation(program, "uGlint");
+        opacityLocation = GLES20.glGetUniformLocation(program, "uOpacity");
+        sweepLocation = GLES20.glGetUniformLocation(program, "uSweep");
+        shineLocation = GLES20.glGetUniformLocation(program, "uShine");
+        labelRectLocation = GLES20.glGetUniformLocation(program, "uLabelRect");
+        backRectLocation = GLES20.glGetUniformLocation(program, "uBackRect");
+        attributes[0] = GLES20.glGetAttribLocation(program, "aPosition");
+        attributes[1] = GLES20.glGetAttribLocation(program, "aNormal");
+        attributes[2] = GLES20.glGetAttribLocation(program, "aUv");
+        GLES20.glUseProgram(program);
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uBody"), 0);
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uLabel"), 1);
+        GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uBack"), 2);
+
+        shadowProjection = GLES20.glGetUniformLocation(shadowProgram, "uProjection");
+        shadowPose = GLES20.glGetUniformLocation(shadowProgram, "uModel");
+        shadowColor = GLES20.glGetUniformLocation(shadowProgram, "uColor");
+        shadowPosition = GLES20.glGetAttribLocation(shadowProgram, "aPosition");
+
+        bodyTexture = texture(body);
         GLES20.glEnable(GLES20.GL_DEPTH_TEST);
         GLES20.glDisable(GLES20.GL_CULL_FACE);
     }
@@ -521,45 +643,36 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
     public void onSurfaceChanged(GL10 unused, int width, int height) {
         GLES20.glViewport(0, 0, width, height);
         aspect = height > 0 ? (float) width / height : 1f;
-        heightPixels = Math.max(height, 1);
-        Matrix.perspectiveM(projection, 0, FOV_DEGREES, aspect, 1f, 20f);
+        Matrix.perspectiveM(projection, 0, FOV_DEGREES, aspect, 1f, 30f);
     }
 
-    private static int texture(Bitmap picture) {
-        int[] texture = new int[1];
-        GLES20.glGenTextures(1, texture, 0);
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture[0]);
+    private int texture(Bitmap picture) {
+        GLES20.glGenTextures(1, textureNames, 0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureNames[0]);
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR_MIPMAP_LINEAR);
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
         GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, picture, 0);
         GLES20.glGenerateMipmap(GLES20.GL_TEXTURE_2D);
-        return texture[0];
+        return textureNames[0];
     }
 
     @Override
     public void onDrawFrame(GL10 unused) {
+        if (paused || released) return;
         GLES20.glClearColor(0f, 0f, 0f, 0f);
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT | GLES20.GL_DEPTH_BUFFER_BIT);
-        if (program == 0 || shadowProgram == 0 || beamProgram == 0 || dustProgram == 0) {
+        Grid current = grid;
+        Layout at = layout;
+        if (!ready || program == 0 || shadowProgram == 0 || current.places.length == 0 || at == null || at.height == 0) {
+            lastFrameMs = 0;
             return;
         }
-
         long now = SystemClock.uptimeMillis();
-        float step = lastFrameMs == 0 ? 0f : Math.min(0.1f, (now - lastFrameMs) / 1000f);
+        float scale = Glass.motionScale();
+        float step = lastFrameMs == 0 || scale == 0f ? 0f : Math.min(MAX_STEP_SECONDS, (now - lastFrameMs) / (1000f * scale));
         lastFrameMs = now;
-        Row current = row;
-        if (current.slots.length == 0) {
-            return;
-        }
-        if (stageStartMs == 0) {
-            // The first frame: the chosen cart is in its place, the others slide in beside it
-            stageStartMs = now;
-            centre = current.chosen;
-            current.slots[current.chosen].appear = 1f;
-        }
-        float seconds = (now - stageStartMs) / 1000f;
         if (unseatWanted) {
             unseatWanted = false;
             seatStartMs = 0;
@@ -568,58 +681,154 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
         if (seatWanted) {
             seatWanted = false;
             seatStartMs = now;
-            seatFromAngle = current.slots[current.chosen].angle;
             clickDue = true;
         }
         // Seconds into the seating, or negative when there is none
-        float seat = seatStartMs != 0 ? (now - seatStartMs) / 1000f : -1f;
+        float seat = seatStartMs == 0 ? -1f : scale == 0f ? SEAT_CLICK_AT + SLOT_CLOSE : (now - seatStartMs) / (1000f * Math.min(1f, scale));
         if (clickDue && seat >= SEAT_CLICK_AT) {
             clickDue = false;
-            main.post(CartStage::playClick);
+            MAIN.post(CartStage::playClick);
         }
         Runnable seated = whenSeated;
         if (seated != null && seat >= SEAT_DONE) {
             whenSeated = null;
-            main.post(seated);
+            MAIN.post(seated);
         }
 
-        // The row slides toward the chosen cart
-        centre += (current.chosen - centre) * (1f - (float) Math.exp(-SLIDE_RATE * step));
-        // The light comes on as the stage opens, and flares for a moment as the cart leaves
-        float light = smooth(seconds / LIGHT_ON);
-        if (seat >= SEAT_CLICK_AT) {
-            light *= 1f + 0.35f * (float) Math.exp(-(seat - SEAT_CLICK_AT) / 0.14f);
+        // The scene's units per pixel: the tiles' pixels map onto the plane the carts stand in
+        float unit = 2f * HALF_HEIGHT / at.height;
+        float cartRoom = Math.max(0f, at.cellHeight - at.nameHeight);
+        float cartHeight = Math.max(0f, Math.min(cartRoom * CART_FILL_HEIGHT, at.cellWidth * CART_FILL_WIDTH / modelAspect)) * unit;
+        boolean moving = seat >= 0f && seat < SEAT_CLICK_AT + SLOT_CLOSE;
+        float scrolled = scroll;
+        int perPage = at.size * at.size;
+        boolean dropping = !entered && scale > 0f && seat < 0f && cartHeight > 0f;
+        if (cartHeight > 0f) entered = true;
+        if (dropping) dropStartMs = now;
+        if (scale == 0f || seat >= 0f || scrolled != current.chosen / perPage || lastChoiceMs != 0
+                || now - dropStartMs >= (perPage - 1) * DROP_GAP_MS * scale) dropStartMs = 0;
+        long sweepStart = sweepStartMs;
+        float sweep = sweepStart == 0 || scale == 0f || seat >= 0f ? 1f : Math.min(1f, (now - sweepStart) / (SWEEP_MS * scale));
+        moving |= sweep < 1f;
+        float dx = bumpX * unit, dy = -bumpY * unit;
+        boolean zooming = current.destination != null;
+        float t = current.progress;
+        float pivotX = (current.pivot % at.size * (at.cellWidth + at.gap) + (at.cellWidth - at.width) / 2f) * unit;
+        float pivotY = ((at.height - cartRoom) / 2f - current.pivot / at.size * (at.cellHeight + at.gap)) * unit;
+        boolean overFolder = false;
+        if (current.hovering >= 0) {
+            for (Place place : current.places) if (place.tile == current.chosen) { overFolder = place.count > 0; break; }
         }
+        for (int i = 0; i < current.places.length; i++) {
+            Place place = current.places[i];
+            Slot slot = place.slot;
+            boolean hover = place.tile == current.hovering;
+            int position = hover ? current.chosen : place.tile;
+            int page = position / perPage, inPage = position % perPage, column = inPage % at.size, row = inPage / at.size;
+            float left = (page - scrolled) * (at.width + at.gap) + column * (at.cellWidth + at.gap);
+            float top = row * (at.cellHeight + at.gap);
+            float targetX = (left + at.cellWidth / 2f - at.width / 2f) * unit;
+            float targetY = (at.height / 2f - (top + cartRoom / 2f)) * unit;
+            float height = cartHeight;
+            float pop = place.tile == (current.hovering >= 0 ? current.hovering : current.chosen) ? 1f : 0f;
+            if (place.count > 0) {
+                int columns = place.count == 1 ? 1 : 2, rows = place.count <= 2 ? 1 : 2;
+                height = Math.min(cartHeight * MINI_SCALE, unit * Math.min(cartRoom * CART_FILL_HEIGHT / rows,
+                        at.cellWidth * CART_FILL_WIDTH / (columns * modelAspect)));
+                // Pack the group round its centre even in very wide tiles. Let each spring absorb the bump.
+                targetX += (place.member % columns - (columns - 1) / 2f) * height * modelAspect / CART_FILL_WIDTH + pop * dx;
+                targetY += ((rows - 1) / 2f - place.member / columns) * height / CART_FILL_HEIGHT + pop * dy;
+                pop *= MINI_POP;
+            } else if (hover && !overFolder) {
+                height *= HOVER_SCALE;
+                targetX += HOVER_OFFSET * at.cellWidth * unit;
+                targetY += HOVER_OFFSET * cartRoom * unit;
+            }
+            if (zooming) {
+                zoomSlot(slot, current, i, t, pivotX, pivotY, targetX, targetY, height, pop, at.width * unit / 2f);
+                continue;
+            }
+            slot.height = height;
+            slot.opacity = 1f;
+            if (!slot.placed) {
+                slot.x = targetX; slot.y = targetY; slot.placed = true;
+            }
+            if (dropping && page == current.chosen / perPage) {
+                slot.y += height * 0.44f;
+                slot.dropping = true;
+            }
+            slot.waiting = slot.dropping && dropStartMs != 0 && now - dropStartMs < inPage * DROP_GAP_MS * scale;
+            if (slot.waiting) { moving = true; continue; }
+            if (scale == 0f || (current.first && current.snap)) settle(slot, targetX, targetY, pop);
+            else moving |= follow(slot, targetX, targetY, pop, column + place.member * MINI_STAGGER, step,
+                    place.count > 0 ? height * modelAspect / CART_FILL_WIDTH : at.cellWidth * unit);
+            if (slot.y <= targetY) slot.dropping = false;
+        }
+        current.first = false;
+        current.snap = false;
+        if (moving) requestFrame();
+        if (cartHeight == 0f) return;
 
-        // The chosen cart's shadow and the beam behind the carts, then the carts, then the dust
-        int nearest = Math.max(0, Math.min(current.slots.length - 1, Math.round(centre)));
+        // Shadows first (all at the back), then the carts; the seated one last, cut off at its slot.
+        Slot seatedCart = null;
         for (int pass = 0; pass < 2; pass++) {
-            for (int i = 0; i < current.slots.length; i++) {
-                Slot slot = current.slots[i];
-                float offset = i - centre;
-                float chosenness = Math.max(0f, 1f - Math.abs(offset));
-                if (pass == 0) {
-                    advance(slot, i == current.chosen, chosenness, seconds, seat, step);
-                    if (i != nearest) {
-                        continue;
-                    }
+            for (Place place : current.places) {
+                Slot slot = place.slot;
+                boolean chosen = place.tile == current.chosen;
+                if (chosen && seat >= 0f && place.count == 0) { seatedCart = slot; continue; }
+                float height = slot.height;
+                if (slot.waiting || height <= 0f || offScreen(slot, height, unit, at)) continue;
+                if (slot.dropping) {
+                    int top = Math.round(place.tile % perPage / at.size * (at.cellHeight + at.gap));
+                    GLES20.glEnable(GLES20.GL_SCISSOR_TEST);
+                    GLES20.glScissor(0, 0, at.width, at.height - top);
                 }
-                if (slot.appear < 0.002f) {
-                    continue; // not in yet
-                }
-                pose(slot, offset, chosenness, seconds, i == current.chosen ? seat : -1f);
+                pose(slot, height, 0f);
+                if (chosen && place.count == 0) { model[12] += dx; model[13] += dy; }
                 if (pass == 0) {
-                    drawShadow(chosenness * Math.min(1f, light));
+                    drawShadow(height, slot.opacity);
                 } else {
-                    drawCart(slot, SIDE_BRIGHTNESS + (1f - SIDE_BRIGHTNESS) * chosenness * (0.55f + 0.45f * light),
-                        chosenness * light);
+                    float brightness = seat >= 0f ? 1f - (1f - SEATED_OTHERS) * Math.min(1f, seat / SEAT_SPIN) : 1f;
+                    // Keep the lifted cart and the travelling members in front of the fading grid.
+                    boolean front = place.tile == current.hovering || (zooming && slot.opacity == 1f);
+                    if (front) GLES20.glDepthRangef(0f, 0.5f);
+                    drawCart(slot, brightness, glint(slot, 0f), shine(slot), chosen ? sweep : 1f);
+                    if (front) GLES20.glDepthRangef(0f, 1f);
                 }
-            }
-            if (pass == 0) {
-                drawBeam(seconds, light);
+                if (slot.dropping) GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
             }
         }
-        drawDust(seconds, light);
+        if (seatedCart != null) drawSeated(seatedCart, cartHeight, seat, unit, at);
+    }
+
+    // Capture the actual spring pose on the GL thread. Only carts absent from one end fade.
+    private static void zoomSlot(Slot slot, Grid grid, int index, float t, float px, float py,
+                                 float x, float y, float height, float pop, float halfWidth) {
+        if (grid.first) {
+            float spread = grid.opening ? 0f : 1f + GameGrid.ZOOM_AWAY;
+            slot.fromX = slot.placed ? slot.x : px + (x - px) * spread;
+            slot.fromY = slot.placed ? slot.y : py + (y - py) * spread;
+            slot.fromHeight = slot.height;
+            slot.fromPop = slot.pop;
+            slot.placed = true;
+            slot.dropping = slot.waiting = false;
+        }
+        boolean leaving = index >= grid.destination.places.length;
+        // Extra members on other pages must not all fly through the visible page.
+        if ((leaving && Math.abs(slot.fromX) > halfWidth) || (slot.fromHeight == 0f && Math.abs(x) > halfWidth)) {
+            slot.height = 0f;
+            return;
+        }
+        if (leaving) {
+            float spread = grid.opening ? 1f + GameGrid.ZOOM_AWAY : 0f;
+            x = px + (slot.fromX - px) * spread;
+            y = py + (slot.fromY - py) * spread;
+            height = pop = 0f;
+            slot.opacity = 1f - t;
+        } else slot.opacity = slot.fromHeight == 0f ? t : 1f;
+        slot.height = slot.fromHeight + (height - slot.fromHeight) * t;
+        settle(slot, slot.fromX + (x - slot.fromX) * t, slot.fromY + (y - slot.fromY) * t,
+                slot.fromPop + (pop - slot.fromPop) * t);
     }
 
     private static float smooth(float t) {
@@ -628,63 +837,128 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
     }
 
     /**
-     * A frame's change to a cart: sliding in if it is new to the row; turning if it is the chosen one, or to face the
-     * front if it is being seated (seat: seconds into the seating, negative for none); else coming to face front.
+     * One frame of a cart's springs toward its tile (and forward, popped, when it is chosen); returns whether it is
+     * still moving. Each column is a little looser than the one before, so a sliding page ripples.
      */
-    private void advance(Slot slot, boolean chosen, float chosenness, float seconds, float seat, float step) {
-        slot.appear += (1f - slot.appear) * (1f - (float) Math.exp(-APPEAR_RATE * step));
-        if (chosen && seat >= 0f) {
-            float front = Math.round(seatFromAngle / 360f) * 360f;
-            slot.angle = seatFromAngle + (front - seatFromAngle) * smooth(seat / SEAT_TURN);
-        } else if (chosen && chosenness > 0.6f) {
-            slot.angle += SPIN_DEGREES_PER_SECOND * smooth(seconds / SPIN_UP) * step;
-        } else {
-            float front = Math.round(slot.angle / 360f) * 360f;
-            slot.angle += (front - slot.angle) * (1f - (float) Math.exp(-7f * step));
+    private static boolean follow(Slot slot, float targetX, float targetY, float popTarget, float column, float step, float tileWidth) {
+        float stiffness = FOLLOW_STIFFNESS * (1f - COLUMN_LOOSENESS * column);
+        float damping = 2f * FOLLOW_DAMPING_RATIO * (float) Math.sqrt(stiffness);
+        float popDamping = 2f * POP_DAMPING_RATIO * (float) Math.sqrt(POP_STIFFNESS);
+        // two half steps: steadier springs at a low frame rate
+        for (int half = 0; half < 2; half++) {
+            float h = step / 2f;
+            slot.vx += (stiffness * (targetX - slot.x) - damping * slot.vx) * h;
+            slot.vy += (stiffness * (targetY - slot.y) - damping * slot.vy) * h;
+            slot.x += slot.vx * h;
+            slot.y += slot.vy * h;
+            slot.popSpeed += (POP_STIFFNESS * (popTarget - slot.pop) - popDamping * slot.popSpeed) * h;
+            slot.pop += slot.popSpeed * h;
         }
+        // It leans into the way it goes, more the faster it goes (in tile widths a second)
+        float tile = Math.max(tileWidth, 1e-3f);
+        slot.lean = Math.max(-MAX_LEAN_DEGREES, Math.min(MAX_LEAN_DEGREES, slot.vx / tile * LEAN_PER_SPEED));
+        boolean settled = Math.abs(targetX - slot.x) < SETTLED * tile && Math.abs(targetY - slot.y) < SETTLED * tile
+            && Math.abs(slot.vx) < SETTLED * tile && Math.abs(slot.vy) < SETTLED * tile
+            && Math.abs(popTarget - slot.pop) < SETTLED * 4f && Math.abs(slot.popSpeed) < SETTLED * 20f;
+        if (settled) settle(slot, targetX, targetY, popTarget);
+        return !settled;
     }
 
-    /** A cart's height at a time into its seating, from the height it had: down, faster as it goes, until it is gone. */
-    private static float seatHeight(float seat, float from) {
-        float t = Math.min(1f, seat / SEAT_DROP_END);
-        return from + (GONE_Y - from) * t * t;
+    private static void settle(Slot slot, float x, float y, float pop) {
+        slot.x = x; slot.y = y; slot.vx = slot.vy = 0f; slot.pop = pop; slot.popSpeed = 0f; slot.lean = 0f;
+    }
+
+    /** A cart wholly beside the view (on another page): not drawn. */
+    private boolean offScreen(Slot slot, float cartHeight, float unit, Layout at) {
+        return Math.abs(slot.x) > at.width / 2f * unit + cartHeight * modelAspect;
+    }
+
+    /** Where the glint is on a cart: it moves with the cart's lean, its turn and its place across the screen. */
+    private float glint(Slot slot, float turnDegrees) {
+        return slot.x / (2f * HALF_HEIGHT * aspect) + (slot.lean + turnDegrees) / 90f;
+    }
+
+    /** The glint's brightness: faint at rest, bright while the cart leans or pops. */
+    private static float shine(Slot slot) {
+        return 0.28f + 0.72f * Math.min(1f, Math.abs(slot.lean) / 14f) + 0.25f * Math.max(0f, slot.pop);
     }
 
     /**
-     * A cart's place and turn: offset is its distance from the screen's centre in carts, chosenness how much it is
-     * the one in the middle (1 there, 0 from the next place on), seat the seconds into its seating (negative: none).
+     * A cart's place, lean and size in the model matrix: its tile's place (followed on the spring), popped forward
+     * when chosen, turned a further turnDegrees (seating).
      */
-    private void pose(Slot slot, float offset, float chosenness, float seconds, float seat) {
-        float x = offset * ROW_SPACING + Math.signum(offset == 0f ? 1f : offset) * (1f - slot.appear) * APPEAR_FROM;
-        float floating = REST_Y + BOB_HEIGHT * (float) Math.sin(2 * Math.PI * seconds / BOB_SECONDS);
-        float y = SIDE_Y + (floating - SIDE_Y) * chosenness;
-        if (seat >= 0f) {
-            // From wherever it is, even still sliding into the middle, all the way out of sight
-            y = seatHeight(seat, y);
-        }
-        float scale = SIDE_SCALE + (1f - SIDE_SCALE) * chosenness;
-        // Leaning back a little while it floats, upright as it drops
-        float tilt = 8f * chosenness * (seat < 0f ? 1f : 1f - smooth(seat / SEAT_TURN));
-        float turn = slot.angle - SIDE_TURN_DEGREES * Math.max(-1f, Math.min(1f, offset));
+    private void pose(Slot slot, float cartHeight, float turnDegrees) {
+        float pop = slot.pop;
+        float scale = cartHeight * (1f + POP_BIGGER * pop);
         Matrix.setIdentityM(model, 0);
-        Matrix.translateM(model, 0, x, y, -CAMERA_DISTANCE - SIDE_BACK * (1f - chosenness));
-        Matrix.rotateM(model, 0, tilt, 1f, 0f, 0f);
-        Matrix.rotateM(model, 0, turn, 0f, 1f, 0f);
+        Matrix.translateM(model, 0, slot.x, slot.y, -CAMERA_DISTANCE + POP_NEARER * cartHeight * pop);
+        Matrix.rotateM(model, 0, REST_TIP_DEGREES - POP_LEAN_BACK_DEGREES * pop, 1f, 0f, 0f);
+        Matrix.rotateM(model, 0, REST_TURN_DEGREES + slot.lean + turnDegrees, 0f, 1f, 0f);
+        Matrix.rotateM(model, 0, -slot.lean * 0.18f, 0f, 0f, 1f);
         Matrix.scaleM(model, 0, scale, scale, scale);
+        Matrix.translateM(model, 0, -centreX, -centreY, 0f);
     }
 
-    private void drawShadow(float strength) {
-        if (strength <= 0.01f) {
-            return;
+    /**
+     * The chosen cart being seated: it spins once round, rising a little, then slides down into the slot that opened
+     * across its tile; below the slot it is gone (cut off there), and the slot closes after it.
+     */
+    private void drawSeated(Slot slot, float cartHeight, float seat, float unit, Layout at) {
+        float turn = 360f * smooth(seat / SEAT_SPIN);
+        float rise = SEAT_RISE * cartHeight * (float) Math.sin(Math.PI * Math.min(1f, seat / SEAT_SPIN));
+        float dropT = Math.max(0f, Math.min(1f, (seat - SEAT_SPIN) / SEAT_DROP));
+        float slotY = slot.y - cartHeight * (0.5f - SLOT_FROM_BOTTOM);
+        float drop = dropT * dropT * (cartHeight * (1f - SLOT_FROM_BOTTOM) + 0.02f);
+        // the slot opens as the spin ends, and closes after the cart
+        float open = smooth((seat - SEAT_SPIN * 0.6f) / (SEAT_SPIN * 0.4f)) * (1f - smooth((seat - SEAT_CLICK_AT) / SLOT_CLOSE));
+        if (seat < SEAT_CLICK_AT + 0.02f) {
+            float restY = slot.y, restPop = slot.pop;
+            slot.y = restY + rise - drop;
+            slot.pop = restPop * (1f - dropT);
+            pose(slot, cartHeight, turn);
+            // Once it drops, only what is above the slot: the cart sinks into it
+            boolean sinking = dropT > 0f;
+            if (sinking) {
+                int slotPixels = Math.round(at.height / 2f + slotY / unit);
+                GLES20.glEnable(GLES20.GL_SCISSOR_TEST);
+                GLES20.glScissor(0, Math.max(0, slotPixels), at.width, at.height);
+            }
+            drawCart(slot, 1f, glint(slot, turn), 1f, 1f);
+            if (sinking) GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
+            slot.y = restY;
+            slot.pop = restPop;
         }
+        if (open > 0.01f) drawSlot(slot.x, slotY, cartHeight, open);
+    }
+
+    /** The slot: a dark line across the tile, a little wider than the cart, opening out and closing again. */
+    private void drawSlot(float x, float y, float cartHeight, float open) {
+        float halfWidth = cartHeight * modelAspect * SLOT_WIDTH / 2f * (0.6f + 0.4f * open);
+        float halfThick = cartHeight * SLOT_THICKNESS / 2f;
         GLES20.glUseProgram(shadowProgram);
-        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(shadowProgram, "uProjection"), 1, false, projection, 0);
-        int modelLocation = GLES20.glGetUniformLocation(shadowProgram, "uModel");
-        int color = GLES20.glGetUniformLocation(shadowProgram, "uColor");
-        int position = GLES20.glGetAttribLocation(shadowProgram, "aPosition");
+        GLES20.glUniformMatrix4fv(shadowProjection, 1, false, projection, 0);
+        Matrix.setIdentityM(scratch, 0);
+        Matrix.translateM(scratch, 0, 0f, 0f, -CAMERA_DISTANCE);
+        GLES20.glUniformMatrix4fv(shadowPose, 1, false, scratch, 0);
+        GLES20.glEnableVertexAttribArray(shadowPosition);
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST);
+        GLES20.glEnable(GLES20.GL_BLEND);
+        GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA);
+        flatQuad(shadowPosition, x - halfWidth, y - halfThick, x + halfWidth, y + halfThick);
+        GLES20.glUniform4f(shadowColor, 0f, 0f, 0f, 0.78f * open);
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        GLES20.glDisable(GLES20.GL_BLEND);
+        GLES20.glEnable(GLES20.GL_DEPTH_TEST);
+        GLES20.glDisableVertexAttribArray(shadowPosition);
+    }
+
+    /** cartHeight: the carts' size, so the shadow keeps its distance from a smaller cart. */
+    private void drawShadow(float cartHeight, float opacity) {
+        GLES20.glUseProgram(shadowProgram);
+        GLES20.glUniformMatrix4fv(shadowProjection, 1, false, projection, 0);
         vertices.position(0);
-        GLES20.glEnableVertexAttribArray(position);
-        GLES20.glVertexAttribPointer(position, 3, GLES20.GL_FLOAT, false, VERTEX_FLOATS * 4, vertices);
+        GLES20.glEnableVertexAttribArray(shadowPosition);
+        GLES20.glVertexAttribPointer(shadowPosition, 3, GLES20.GL_FLOAT, false, VERTEX_FLOATS * 4, vertices);
         indices.position(0);
         GLES20.glEnable(GLES20.GL_BLEND);
         GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA); // black with alpha, premultiplied
@@ -692,100 +966,62 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
             // The dark copy in the middle first, then the ring of lighter ones: each pixel keeps the first
             boolean core = copy == 0;
             double angle = 2 * Math.PI * copy / SHADOW_RING;
-            float x = SHADOW_RIGHT + (core ? 0f : SHADOW_BLUR * (float) Math.cos(angle));
-            float y = -SHADOW_DOWN + (core ? 0f : SHADOW_BLUR * (float) Math.sin(angle));
+            float x = cartHeight * (SHADOW_RIGHT + (core ? 0f : SHADOW_BLUR * (float) Math.cos(angle)));
+            float y = cartHeight * (-SHADOW_DOWN + (core ? 0f : SHADOW_BLUR * (float) Math.sin(angle)));
             Matrix.setIdentityM(scratch, 0);
-            Matrix.translateM(scratch, 0, x, y, -SHADOW_BEHIND);
+            Matrix.translateM(scratch, 0, x, y, -SHADOW_BEHIND * cartHeight);
             Matrix.multiplyMM(shadowModel, 0, scratch, 0, model, 0);
-            float dark = (1f - (core ? SHADOW_CORE : SHADOW_EDGE)) * strength;
-            GLES20.glUniformMatrix4fv(modelLocation, 1, false, shadowModel, 0);
-            GLES20.glUniform4f(color, 0f, 0f, 0f, dark);
+            float dark = 1f - (core ? SHADOW_CORE : SHADOW_EDGE);
+            GLES20.glUniformMatrix4fv(shadowPose, 1, false, shadowModel, 0);
+            GLES20.glUniform4f(shadowColor, 0f, 0f, 0f, dark * opacity);
             GLES20.glDrawElements(GLES20.GL_TRIANGLES, indexCount, GLES20.GL_UNSIGNED_SHORT, indices);
         }
         GLES20.glDisable(GLES20.GL_BLEND);
-        GLES20.glDisableVertexAttribArray(position);
+        GLES20.glDisableVertexAttribArray(shadowPosition);
     }
 
-    private void drawBeam(float seconds, float strength) {
-        if (strength <= 0.01f) {
-            return;
-        }
-        GLES20.glUseProgram(beamProgram);
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(beamProgram, "uAspect"), aspect);
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(beamProgram, "uTime"), seconds);
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(beamProgram, "uStrength"), strength);
-        int position = GLES20.glGetAttribLocation(beamProgram, "aPosition");
-        GLES20.glDisable(GLES20.GL_DEPTH_TEST);
-        GLES20.glEnable(GLES20.GL_BLEND);
-        GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE);
-        GLES20.glEnableVertexAttribArray(position);
-        flatQuad(position, -1f, 0f, 1f, 1f);
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
-        GLES20.glDisableVertexAttribArray(position);
-        GLES20.glDisable(GLES20.GL_BLEND);
-        GLES20.glEnable(GLES20.GL_DEPTH_TEST);
-    }
-
-    private void drawDust(float seconds, float strength) {
-        if (strength <= 0.01f) {
-            return;
-        }
-        GLES20.glUseProgram(dustProgram);
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(dustProgram, "uAspect"), aspect);
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(dustProgram, "uTime"), seconds);
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(dustProgram, "uStrength"), strength);
-        // The points' size follows the screen's (about 3 to 7 pixels on a 1080-line panel)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(dustProgram, "uPixels"), heightPixels / 540f);
-        int seed = GLES20.glGetAttribLocation(dustProgram, "aSeed");
-        GLES20.glDisable(GLES20.GL_DEPTH_TEST);
-        GLES20.glEnable(GLES20.GL_BLEND);
-        GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE);
-        dust.position(0);
-        GLES20.glEnableVertexAttribArray(seed);
-        GLES20.glVertexAttribPointer(seed, 3, GLES20.GL_FLOAT, false, 0, dust);
-        GLES20.glDrawArrays(GLES20.GL_POINTS, 0, DUST_COUNT);
-        GLES20.glDisableVertexAttribArray(seed);
-        GLES20.glDisable(GLES20.GL_BLEND);
-        GLES20.glEnable(GLES20.GL_DEPTH_TEST);
-    }
-
-    private void drawCart(Slot slot, float brightness, float uplight) {
+    private void drawCart(Slot slot, float brightness, float glint, float shine, float sweep) {
         if (slot.textureGeneration != generation) {
             slot.labelTexture = texture(slot.card.label);
             slot.backTexture = texture(slot.card.back);
             slot.textureGeneration = generation;
         }
         GLES20.glUseProgram(program);
-        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(program, "uProjection"), 1, false, projection, 0);
-        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(program, "uModel"), 1, false, model, 0);
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uBrightness"), brightness);
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uUplight"), uplight);
-        GLES20.glUniform4fv(GLES20.glGetUniformLocation(program, "uLabelRect"), 1, labelRect, 0);
-        GLES20.glUniform4fv(GLES20.glGetUniformLocation(program, "uBackRect"), 1, backRect, 0);
-        int[] textures = {bodyTexture, slot.labelTexture, slot.backTexture};
-        String[] samplers = {"uBody", "uLabel", "uBack"};
-        for (int unit = textures.length - 1; unit >= 0; unit--) {
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + unit);
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[unit]);
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(program, samplers[unit]), unit);
-        }
-        int stride = VERTEX_FLOATS * 4;
-        String[] names = {"aPosition", "aNormal", "aUv"};
-        int[] sizes = {3, 3, 2};
+        GLES20.glUniformMatrix4fv(projectionLocation, 1, false, projection, 0);
+        GLES20.glUniformMatrix4fv(modelLocation, 1, false, model, 0);
+        GLES20.glUniform1f(brightnessLocation, brightness);
+        GLES20.glUniform1f(opacityLocation, slot.opacity);
+        GLES20.glUniform1f(glintLocation, glint);
+        GLES20.glUniform1f(sweepLocation, 1.7f * sweep - 0.16f);
+        GLES20.glUniform1f(shineLocation, shine);
+        GLES20.glUniform4fv(labelRectLocation, 1, labelRect, 0);
+        GLES20.glUniform4fv(backRectLocation, 1, backRect, 0);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE2);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, slot.backTexture);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, slot.labelTexture);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, bodyTexture);
         int offset = 0;
-        int[] locations = new int[names.length];
-        for (int i = 0; i < names.length; i++) {
-            locations[i] = GLES20.glGetAttribLocation(program, names[i]);
-            if (locations[i] >= 0) {
+        for (int i = 0; i < attributes.length; i++) {
+            int location = attributes[i], size = ATTRIBUTE_SIZES[i];
+            if (location >= 0) {
                 vertices.position(offset);
-                GLES20.glEnableVertexAttribArray(locations[i]);
-                GLES20.glVertexAttribPointer(locations[i], sizes[i], GLES20.GL_FLOAT, false, stride, vertices);
+                GLES20.glEnableVertexAttribArray(location);
+                GLES20.glVertexAttribPointer(location, size, GLES20.GL_FLOAT, false, VERTEX_FLOATS * 4, vertices);
             }
-            offset += sizes[i];
+            offset += size;
+        }
+        // A fading cart mixes with what is under it (premultiplied, as the shader writes it).
+        boolean fading = slot.opacity < 1f;
+        if (fading) {
+            GLES20.glEnable(GLES20.GL_BLEND);
+            GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA);
         }
         indices.position(0);
         GLES20.glDrawElements(GLES20.GL_TRIANGLES, indexCount, GLES20.GL_UNSIGNED_SHORT, indices);
-        for (int location : locations) {
+        if (fading) GLES20.glDisable(GLES20.GL_BLEND);
+        for (int location : attributes) {
             if (location >= 0) {
                 GLES20.glDisableVertexAttribArray(location);
             }
@@ -799,28 +1035,44 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
         GLES20.glVertexAttribPointer(position, 2, GLES20.GL_FLOAT, false, 0, quad);
     }
 
-    private static int link(String vertexSource, String fragmentSource) {
+    /** A linked shader program, or 0 when it fails (logged). Also the banner's (BannerView). */
+    static int link(String vertexSource, String fragmentSource) {
         int vertex = compile(GLES20.GL_VERTEX_SHADER, vertexSource);
-        int fragment = compile(GLES20.GL_FRAGMENT_SHADER, fragmentSource);
-        if (vertex == 0 || fragment == 0) {
-            return 0;
+        if (vertex == 0) return 0;
+        int fragment = 0;
+        try {
+            fragment = compile(GLES20.GL_FRAGMENT_SHADER, fragmentSource);
+            if (fragment == 0) return 0;
+            int linked = GLES20.glCreateProgram();
+            if (linked == 0) {
+                Log.e(TAG, "Could not create GL program: " + GLES20.glGetError());
+                return 0;
+            }
+            GLES20.glAttachShader(linked, vertex);
+            GLES20.glAttachShader(linked, fragment);
+            GLES20.glLinkProgram(linked);
+            GLES20.glDetachShader(linked, vertex);
+            GLES20.glDetachShader(linked, fragment);
+            int[] status = new int[1];
+            GLES20.glGetProgramiv(linked, GLES20.GL_LINK_STATUS, status, 0);
+            if (status[0] == 0) {
+                Log.e(TAG, "Shader link failed: " + GLES20.glGetProgramInfoLog(linked));
+                GLES20.glDeleteProgram(linked);
+                return 0;
+            }
+            return linked;
+        } finally {
+            GLES20.glDeleteShader(vertex);
+            if (fragment != 0) GLES20.glDeleteShader(fragment);
         }
-        int linked = GLES20.glCreateProgram();
-        GLES20.glAttachShader(linked, vertex);
-        GLES20.glAttachShader(linked, fragment);
-        GLES20.glLinkProgram(linked);
-        int[] status = new int[1];
-        GLES20.glGetProgramiv(linked, GLES20.GL_LINK_STATUS, status, 0);
-        if (status[0] == 0) {
-            Log.e(TAG, "Shader link failed: " + GLES20.glGetProgramInfoLog(linked));
-            GLES20.glDeleteProgram(linked);
-            return 0;
-        }
-        return linked;
     }
 
     private static int compile(int type, String source) {
         int shader = GLES20.glCreateShader(type);
+        if (shader == 0) {
+            Log.e(TAG, "Could not create shader " + type + ": " + GLES20.glGetError());
+            return 0;
+        }
         GLES20.glShaderSource(shader, source);
         GLES20.glCompileShader(shader);
         int[] status = new int[1];
@@ -838,6 +1090,7 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
     private static final int CLICK_RATE = 44100;
     private static final float CLICK_SECONDS = 0.09f;
     private static final float CLICK_VOLUME = 0.30f;
+    private static final short[] CLICK_SAMPLES = clickSamples();
 
     /**
      * A cart going into the console, softly: a muted tick (a short breath of noise and a mid tone, eased in over a
@@ -872,7 +1125,6 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
 
     private static void playClick() {
         try {
-            short[] samples = clickSamples();
             AudioTrack track = new AudioTrack.Builder()
                 .setAudioAttributes(new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_GAME)
@@ -884,12 +1136,12 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build())
                 .setTransferMode(AudioTrack.MODE_STATIC)
-                .setBufferSizeInBytes(samples.length * 2)
+                .setBufferSizeInBytes(CLICK_SAMPLES.length * 2)
                 .build();
-            track.write(samples, 0, samples.length);
+            track.write(CLICK_SAMPLES, 0, CLICK_SAMPLES.length);
             track.play();
             Log.i(TAG, "Click played");
-            new Handler(Looper.getMainLooper()).postDelayed(track::release, 600);
+            MAIN.postDelayed(track::release, 600);
         } catch (RuntimeException e) {
             // No sound is no loss: the cart still slots in
             Log.w(TAG, "No click: " + e);

@@ -122,7 +122,7 @@ jobs:
           
           
           ROLE_IDS = {'somniel': '1578149886262517902', 'exaltds': '1578149887437185128',
-                      'emblemds': '1578149887437185128', 'cerulean': '1578149888775032872'}
+                      'emblemds': '1578149887437185128', '3comp': '1578149887437185128', 'cerulean': '1578149888775032872'}
           
           
           def payloads(release, repo, notify=False):
@@ -144,7 +144,7 @@ jobs:
               description = ('A new prerelease is available.' if release.get('prerelease') else 'A new release is available.')
               description += '\n[View release and downloads](' + link + ')\nPatch notes follow below.'
               embed = {'title': (display + ' — ' + tag)[:256], 'url': link,
-                       'description': description, 'color': {'Somniel': 5793266, 'EmblemDS': 10181046, 'Cerulean': 3447003}.get(display, 5793266),
+                       'description': description, 'color': {'Somniel': 5793266, 'EmblemDS': 10181046, '3comp': 10181046, 'Cerulean': 3447003}.get(display, 5793266),
                        'footer': {'text': repo + ' · release ' + str(release['id'])}}
               if release.get('published_at'):
                   embed['timestamp'] = release['published_at']
@@ -181,7 +181,7 @@ jobs:
               with open(os.environ['GITHUB_EVENT_PATH'], encoding='utf-8') as f:
                   event = json.load(f)
               repo = os.environ['GITHUB_REPOSITORY']
-              if repo.lower() not in ('teton-dev/somniel', 'teton-dev/cerulean', 'teton-dev/exaltds', 'teton-dev/emblemds'):
+              if repo.lower() not in ('teton-dev/somniel', 'teton-dev/cerulean', 'teton-dev/exaltds', 'teton-dev/emblemds', 'teton-dev/3comp'):
                   raise DeliveryError('This feed is restricted to the configured project repositories.')
               if os.environ['GITHUB_EVENT_NAME'] == 'release':
                   if event.get('action') != 'published':

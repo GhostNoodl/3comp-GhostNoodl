@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.ExaltDS" parent="@android:style/Theme.Material.NoActionBar.Fullscreen">
-        <item name="android:windowBackground">@color/exalt_navy</item>
-        <item name="android:colorAccent">#E2B455</item>
-        <item name="android:navigationBarColor">@color/exalt_navy</item>
-        <item name="android:statusBarColor">@color/exalt_navy</item>
+        <item name="android:windowBackground">@color/exalt_ground</item>
+        <item name="android:colorAccent">#2C8CF0</item>
+        <item name="android:navigationBarColor">@color/exalt_ground</item>
+        <item name="android:statusBarColor">@color/exalt_ground</item>
     </style>
 </resources>

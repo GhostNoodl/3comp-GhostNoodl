@@ -29,7 +29,7 @@ pub struct Audio {
     disconnected: Arc<AtomicBool>,
 }
 impl Audio {
-    pub fn open(managed: bool, low_latency: bool) -> Result<Self, String> {
+    pub fn open(managed: bool, low_latency: bool, performance: AudioPerformanceMode) -> Result<Self, String> {
         let disconnected = Arc::new(AtomicBool::new(false));
         let failed = disconnected.clone();
         let (shared, callback): (Shared, AudioStreamDataCallback) = if managed {
@@ -101,7 +101,7 @@ impl Audio {
             .direction(AudioDirection::Output)
             .channel_count(2)
             .format(AudioFormat::PCM_Float)
-            .performance_mode(AudioPerformanceMode::LowLatency)
+            .performance_mode(performance)
             .error_callback(Box::new(move |_, _| {
                 failed.store(true, Ordering::Relaxed);
             }))

@@ -134,7 +134,7 @@ def convert(zip_path, out_dir):
     licenses = os.path.join(os.path.dirname(os.path.abspath(out_dir)), "licenses")
     os.makedirs(licenses, exist_ok=True)
     with open(os.path.join(licenses, "3DS-CARTRIDGE-MODEL.txt"), "w", encoding="utf-8", newline="\n") as f:
-        f.write(license_text.strip() + "\n\nChanged for EmblemDS: the sample label and the code on the back are painted"
+        f.write(license_text.strip() + "\n\nChanged for 3comp: the sample label and the code on the back are painted"
                 " over; the game picker draws each game's own label (its icon and banner, read from the player's"
                 " copy) and code there.\n")
     print(f"{out_dir}: {len(positions)} vertices, {len(indices) // 3} triangles, size "

@@ -12,8 +12,11 @@ compiled and linked there), so the APK carries a compiler:
   sysroot for API 30 (C headers, crt objects, libc/libm/libdl stubs, libunwind.a), which setup
   unpacks into the app's files.
 
-The packages are pinned with their SHA-256 and kept in a cache (Termux's pool drops old versions).
-LLVM is Apache-2.0 with LLVM exceptions; its license goes in with the app (assets/licenses).
+The packages are pinned with their SHA-256 and kept in a cache. Termux's pool drops old versions, so the 3comp
+repository's release `build-packages` holds a copy of each; after changing a pin, add the new file there.
+LLVM is Apache-2.0 with LLVM exceptions; its license goes in with the app (assets/licenses), and so
+do the other packages' copyright files (CLANG-KIT-LIBRARIES.txt), or upstream's license where the
+package carries none (UPSTREAM_NOTICES).
 
 Usage: python clang-kit.py <android NDK> <out dir> [<cache dir>]
 """
@@ -23,10 +26,13 @@ import os
 import shutil
 import sys
 import tarfile
+import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
 POOL = 'https://packages.termux.dev/apt/termux-main/pool/main/'
+OUR_COPY = 'https://github.com/teton-dev/3comp/releases/download/build-packages/'
 PACKAGES = [
     ('c/clang/clang_21.1.8-3_aarch64.deb', '9fb565013b96ce10abd8f8f217aaebb48f72873f53acbf8886329bcea841a21c'),
     ('l/lld/lld_21.1.8-3_aarch64.deb', '6299c8fdff59dcff972f6b444805bcdb211c2bd797a64d2ddb3875e699f30630'),
@@ -47,6 +53,21 @@ LIBRARIES = ['libLLVM.so', 'libclang-cpp.so', 'libc++_shared.so', 'libffi.so', '
              'libcharset.so', 'libz.so.1', 'libzstd.so.1', 'libxml2.so.16']
 RENAMES = {b'libz.so.1': b'libz_1.so', b'libzstd.so.1': b'libzstd_1.so', b'libxml2.so.16': b'libxml2_16.so'}
 API = '30'
+# notices for packages that carry none: upstream's own license at the packaged version, kept beside this script.
+# zstd's copyright file only links to a GPL-2.0 text outside the package; zstd is BSD-3-Clause or GPL-2.0, and its
+# BSD notice (facebook/zstd v1.6.0 LICENSE) must go with the binary.
+UPSTREAM_NOTICES = {'zstd': 'zstd-LICENSE.txt'}
+
+
+def download(path):
+    """A pinned package from Termux's pool, or our copy once the pool has dropped that version."""
+    for url in (POOL + path, OUR_COPY + urllib.parse.quote(os.path.basename(path))):
+        try:
+            return urllib.request.urlopen(url, timeout=120).read()
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+    sys.exit(f'{path}: neither in {POOL} nor in {OUR_COPY}')
 
 
 def fetch(cache):
@@ -55,7 +76,7 @@ def fetch(cache):
         file = os.path.join(cache, os.path.basename(path))
         if not os.path.isfile(file) or hashlib.sha256(open(file, 'rb').read()).hexdigest() != sha:
             print('fetching', path)
-            data = urllib.request.urlopen(POOL + path, timeout=120).read()
+            data = download(path)
             if hashlib.sha256(data).hexdigest() != sha:
                 sys.exit(f'{path}: SHA-256 does not match the pinned one')
             open(file, 'wb').write(data)
@@ -139,6 +160,18 @@ def main():
     if license is None:
         license = next(data for path, data in files.items() if path.startswith('share/doc/') and path.endswith(('LICENSE', 'LICENSE.TXT', 'copyright')) and 'clang' in path)
     open(os.path.join(licenses, 'LLVM.txt'), 'wb').write(license)
+    # the other packages' own notices (MIT, BSD, zlib), which their licenses require to go with the binaries
+    notices = {path.split('/')[2]: data for path, data in files.items()
+               if path.startswith('share/doc/') and path.endswith('/copyright')}
+    if not notices:
+        sys.exit('no share/doc/<package>/copyright in the packages')
+    here = os.path.dirname(os.path.abspath(__file__))
+    for package, name in UPSTREAM_NOTICES.items():
+        if not notices.get(package, b'').strip():
+            notices[package] = open(os.path.join(here, name), 'rb').read()
+    with open(os.path.join(licenses, 'CLANG-KIT-LIBRARIES.txt'), 'wb') as file:
+        for package, data in sorted(notices.items()):
+            file.write(f'=== {package} ===\n'.encode() + data.rstrip(b'\n') + b'\n\n')
     size = sum(os.path.getsize(os.path.join(libs, n)) for n in os.listdir(libs))
     print(f'clang kit: {size / 1048576:.0f} MB of programs and libraries, assets/clang-kit.zip '
           f'{os.path.getsize(os.path.join(out, "assets", "clang-kit.zip")) / 1048576:.0f} MB')

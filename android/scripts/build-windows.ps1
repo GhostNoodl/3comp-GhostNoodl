@@ -6,7 +6,7 @@ param(
     [string]$OutputDirectory = '',
     [string]$BuildTools = '36.0.0',
     [string]$Platform = 'android-37.0',
-    # zakuroishi (the library app) or exalt (ExaltDS: its own package, android/exalt manifest and resources)
+    # zakuroishi (the library app) or exalt (EmblemDS: its own package, android/exalt manifest and resources)
     [ValidateSet('zakuroishi','exalt')][string]$Flavor = 'zakuroishi',
     # FFmpeg for arm64 Android (android/scripts/build-ffmpeg.sh's prefix): ships libexalt_ffmpeg.so and FFmpeg's
     # libraries, which HD movie import decodes with; without it the import says it isn't available
@@ -39,7 +39,35 @@ if ($ReleaseVersion) {
     if ($manifestVersion -ne $version) {
         throw "Release $version, but $releaseManifest has versionName $manifestVersion (versionCode $($manifestRoot.GetAttribute('versionCode',$androidNs))): raise versionName and versionCode there first"
     }
+    # The in-app updater refuses an APK whose versionCode isn't above the installed one, so a release that doesn't
+    # raise it reaches nobody. Released versions are the tags v* (ExaltDS and EmblemDS) and 3comp/v* (teton-dev/3comp,
+    # whose v1.0.0 would clash with EmblemDS's here, so its tags are fetched under 3comp/). Fetch both first.
+    $manifestCode = [int]$manifestRoot.GetAttribute('versionCode',$androidNs)
+    $releasedCode = 0; $releasedTag = ''
+    $tags = @(git -C $repo tag --list 'v*' '3comp/v*')
+    if ($LASTEXITCODE -ne 0) { throw "Cannot list the release tags of $repo" }
+    foreach ($tag in $tags) {
+        # tags from before the exalt flavor have no such manifest
+        if (!(git -C $repo ls-tree --name-only $tag -- android/exalt/AndroidManifest.xml)) { continue }
+        $tagged = git -C $repo show "${tag}:android/exalt/AndroidManifest.xml"
+        if ($LASTEXITCODE -ne 0) { throw "Cannot read $tag's android/exalt/AndroidManifest.xml" }
+        $code = [int]([xml]($tagged -join "`n")).DocumentElement.GetAttribute('versionCode',$androidNs)
+        if ($code -gt $releasedCode) { $releasedCode = $code; $releasedTag = $tag }
+    }
+    # with no tags (a shallow or tagless checkout) every versionCode would pass, the released ones too
+    if (!$releasedTag) { throw "Release ${version}: no v* or 3comp/v* tag with android/exalt/AndroidManifest.xml in $repo, so the released versionCode is unknown: fetch the release repository's tags first" }
+    if ($manifestCode -le $releasedCode) {
+        throw "Release $version has versionCode $manifestCode, not above ${releasedTag}'s ${releasedCode}: raise it in $releaseManifest"
+    }
+    # every release so far shipped HD movie decoding (android/scripts/build-ffmpeg.sh)
+    if (!$FFmpeg) { throw "Release $version needs -FFmpeg (the FFmpeg prefix android/scripts/build-ffmpeg.sh made)" }
+    # releases carry no telemetry address: the key in local-res has shipped before and is public
+    if (Test-Path -LiteralPath (Join-Path $repo 'android/exalt/local-res')) {
+        throw "Release $version must not include android/exalt/local-res (telemetry address and key); build from a checkout without it"
+    }
 }
+# EmblemDS's game picker: its pictures, font, menu music and sounds (android/exalt/assets), bundled whole
+$pickerAssetFolders = @('picker','fonts','menu_music')
 $ndkBin = Join-Path $Ndk 'toolchains/llvm/prebuilt/windows-x86_64/bin'
 $tools = Join-Path $Sdk "build-tools/$BuildTools"
 $androidJar = Join-Path $Sdk "platforms/$Platform/android.jar"
@@ -52,10 +80,16 @@ $run = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('
 $work = Join-Path $out "work-$run"
 New-Item -ItemType Directory -Force "$work/classes", "$work/dex", "$work/lib/arm64-v8a" | Out-Null
 $log = Join-Path $out "build-$run.log"
-$apk = Join-Path $out ($(if ($Flavor -eq 'exalt') { 'exaltds' } else { 'zakuro-android-test' }) + "-$run.apk")
-$package = if ($Flavor -eq 'exalt') { 'io.github.exaltds' } else { 'io.github.zakuro.android' }
-$launcherActivity = if ($Flavor -eq 'exalt') { 'io.github.zakuro.android.GamePicker' } else { 'io.github.zakuro.android.Launcher' }
-$appDir = if ($Flavor -eq 'exalt') { 'android/exalt' } else { 'android/app/src/main' }
+$identity = @{
+    zakuroishi = @{ Apk = 'zakuro-android-test'; Package = 'io.github.zakuro.android'; Launcher = 'io.github.zakuro.android.Launcher'; AppDir = 'android/app/src/main' }
+    exalt      = @{ Apk = 'exaltds'; Package = 'io.github.exaltds'; Launcher = 'io.github.zakuro.android.GamePicker'; AppDir = 'android/exalt' }
+}[$Flavor]
+$apk = Join-Path $out ($identity.Apk + "-$run.apk")
+$package = $identity.Package
+$launcherActivity = $identity.Launcher
+$appDir = $identity.AppDir
+# EmblemDS builds the game's code on the device (android/exalt/clang-kit.py)
+$compilerKit = $Flavor -eq 'exalt'
 function Invoke-Tool([string]$Exe, [string[]]$Arguments) {
     # Windows PowerShell 5.1 turns native stderr into terminating errors under Stop;
     # the exit code below is the real failure signal.
@@ -68,7 +102,7 @@ function Invoke-Tool([string]$Exe, [string[]]$Arguments) {
     }
 }
 $vars = @('JAVA_HOME','PATH','CARGO_TARGET_DIR','CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER',
-    'CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS','CC_aarch64_linux_android','AR_aarch64_linux_android')
+    'CARGO_ENCODED_RUSTFLAGS','CC_aarch64_linux_android','AR_aarch64_linux_android')
 $previous = @{}
 foreach ($name in $vars) { $previous[$name] = [Environment]::GetEnvironmentVariable($name,'Process') }
 $oldLocation = Get-Location
@@ -89,7 +123,12 @@ try {
         throw "Cannot acquire Windows build lock at $env:CARGO_TARGET_DIR/.build.lock; another build may be running."
     }
     $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "$ndkBin/aarch64-linux-android30-clang.cmd"
-    $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = '-C link-arg=-Wl,-z,max-page-size=16384'
+    # Panic messages carry source paths; remap the ones that hold this machine's user name and folders (Cargo
+    # home, the repository, and the target folder, where build scripts write generated code). The encoded form
+    # separates flags with 0x1F, so these paths may hold spaces; with --target it reaches the Android code only.
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+    $env:CARGO_ENCODED_RUSTFLAGS = @('-C','link-arg=-Wl,-z,max-page-size=16384',"--remap-path-prefix=$cargoHome=/cargo",
+        "--remap-path-prefix=$repo=/src","--remap-path-prefix=$env:CARGO_TARGET_DIR=/target") -join [char]0x1F
     $env:CC_aarch64_linux_android = $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER
     $env:AR_aarch64_linux_android = "$ndkBin/llvm-ar.exe"
     $driverBuild = Join-Path $env:CARGO_TARGET_DIR 'adrenotools'
@@ -115,6 +154,19 @@ try {
         '-DCMAKE_BUILD_TYPE=Release','-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384')
     Invoke-Tool $CMake @('--build',$lsfgBuild,'--parallel','8')
     Invoke-Tool "$ndkBin/llvm-strip.exe" @('-o',"$work/lib/arm64-v8a/liblsfg_bridge.so","$lsfgBuild/liblsfg_bridge.so")
+    if ($Flavor -eq 'exalt') {
+        # update decryption (android/third_party/cia3ds, UpdateDecrypt.java): only EmblemDS downloads game updates
+        Invoke-Tool 'python' @('-I',"$repo/android/cia3ds/fetch.py")
+        $cia3dsBuild = Join-Path $env:CARGO_TARGET_DIR 'cia3ds'
+        Invoke-Tool $CMake @('-S',"$repo/android/third_party/cia3ds",'-B',$cia3dsBuild,'-G','MinGW Makefiles',
+            "-DCMAKE_MAKE_PROGRAM=$Ndk/prebuilt/windows-x86_64/bin/make.exe",
+            "-DCMAKE_TOOLCHAIN_FILE=$Ndk/build/cmake/android.toolchain.cmake",
+            '-DANDROID_ABI=arm64-v8a','-DANDROID_PLATFORM=android-30','-DANDROID_STL=c++_static',
+            '-DCMAKE_CXX_FLAGS=--driver-mode=g++',
+            '-DCMAKE_BUILD_TYPE=Release','-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384')
+        Invoke-Tool $CMake @('--build',$cia3dsBuild,'--parallel','8')
+        Invoke-Tool "$ndkBin/llvm-strip.exe" @('-o',"$work/lib/arm64-v8a/libcia3ds.so","$cia3dsBuild/libcia3ds.so")
+    }
     Invoke-Tool 'rustup' @('target','add','--toolchain','1.95.0','aarch64-linux-android')
     Invoke-Tool 'cargo' @('+1.95.0','build','--release','--locked','--target','aarch64-linux-android',
         '-p','zakuro-android','--lib','--features','zakuro-gpu/vulkan')
@@ -153,23 +205,41 @@ try {
     foreach ($license in @('ADRENOTOOLS','LINKERNSBYPASS','LSFG','ZAKURO')) {
         Copy-Item -LiteralPath "$repo/android/app/src/main/assets/licenses/$license.txt" -Destination "$work/assets/licenses/$license.txt"
     }
+    # the native library's Rust crates, and oras-mods' PokeDaisy-based files, which put a build that includes them
+    # under the GPL version 3 (crates/oras-mods/NOTICE)
+    Invoke-Tool 'python' @('-I',"$repo/android/scripts/rust-licenses.py",$repo,"$work/assets/licenses/RUST-CRATES.txt")
+    Copy-Item -LiteralPath "$repo/crates/oras-mods/NOTICE" -Destination "$work/assets/licenses/ORAS-MODS-NOTICE.txt"
+    Copy-Item -LiteralPath "$repo/crates/oras-mods/LICENSE-GPL-3.0.txt" -Destination "$work/assets/licenses/GPL-3.0.txt"
     if ($FFmpeg) { Copy-Item -LiteralPath "$FFmpeg/LICENSE-FFMPEG.txt" -Destination "$work/assets/licenses/FFMPEG.txt" }
-    # ExaltDS's on-device compiler (android/exalt/clang-kit.py): programs and libraries for lib/,
-    # headers and runtime in assets/clang-kit.zip, LLVM's license
-    if ($Flavor -eq 'exalt') {
+    # the on-device compiler (android/exalt/clang-kit.py): programs and libraries for lib/,
+    # headers and runtime in assets/clang-kit.zip, LLVM's license (exalt-mods is in the native library either way)
+    if ($compilerKit) {
         Invoke-Tool 'python' @('-I',"$repo/android/exalt/clang-kit.py",$Ndk,"$work/kit","$repo/build/clang-kit-cache")
         Copy-Item -LiteralPath "$work/kit/assets/clang-kit.zip" -Destination "$work/assets/clang-kit.zip"
         Copy-Item -LiteralPath "$work/kit/assets/licenses/LLVM.txt" -Destination "$work/assets/licenses/LLVM.txt"
+        Copy-Item -LiteralPath "$work/kit/assets/licenses/CLANG-KIT-LIBRARIES.txt" -Destination "$work/assets/licenses/CLANG-KIT-LIBRARIES.txt"
         Copy-Item -LiteralPath "$repo/crates/exalt-mods/NOTICE.md" -Destination "$work/assets/licenses/EXALT-MODS.txt"
+    }
+    if ($Flavor -eq 'exalt') {
         # the game picker's 3DS cartridge (android/exalt/cart3ds.py; CC BY 4.0, credited in the license file)
         New-Item -ItemType Directory -Force "$work/assets/cart" | Out-Null
         foreach ($cart in @('cart3ds.mesh','body.png')) { Copy-Item -LiteralPath "$repo/android/exalt/assets/cart/$cart" -Destination "$work/assets/cart/$cart" }
         Copy-Item -LiteralPath "$repo/android/exalt/assets/licenses/3DS-CARTRIDGE-MODEL.txt" -Destination "$work/assets/licenses/3DS-CARTRIDGE-MODEL.txt"
+        Copy-Item -LiteralPath "$repo/android/exalt/assets/licenses/CIA3DS.txt" -Destination "$work/assets/licenses/CIA3DS.txt"
+        Copy-Item -LiteralPath "$repo/android/exalt/THIRD_PARTY_NOTICES.md" -Destination "$work/assets/licenses/THIRD_PARTY_NOTICES.md"
+        # the picker's art (made for EmblemDS) and its font, Cal Sans Text UI (SIL OFL 1.1)
+        foreach ($folder in $pickerAssetFolders) { Copy-Item -Recurse -Force -LiteralPath "$repo/android/exalt/assets/$folder" -Destination "$work/assets/$folder" }
+        Copy-Item -LiteralPath "$repo/android/exalt/assets/licenses/CAL-SANS-UI.txt" -Destination "$work/assets/licenses/CAL-SANS-UI.txt"
+        # the picker's menu music and sounds (assets/menu_music, made by android/exalt/encode-menu-audio.py) and their license
+        Copy-Item -LiteralPath "$repo/android/exalt/assets/licenses/MENU-MUSIC.txt" -Destination "$work/assets/licenses/MENU-MUSIC.txt"
+        # the picker's compatibility rating reads Zakuro's list as it is (Compat.java)
+        New-Item -ItemType Directory -Force "$work/assets/compat" | Out-Null
+        Copy-Item -LiteralPath "$repo/COMPATIBILITY.md" -Destination "$work/assets/compat/COMPATIBILITY.md"
     }
     Invoke-Tool "$JavaHome/bin/jar.exe" @('--update','--file',"$work/unsigned.apk",'--no-manifest',
         '--no-compress','-C',"$work/dex",'classes.dex','-C',$work,'lib','-C',$work,'assets')
     # the compiler's ~200 MB compress well; installed with extractNativeLibs, they need not be stored
-    if ($Flavor -eq 'exalt') {
+    if ($compilerKit) {
         Invoke-Tool "$JavaHome/bin/jar.exe" @('--update','--file',"$work/unsigned.apk",'--no-manifest','-C',"$work/kit",'lib')
     }
     Invoke-Tool "$tools/zipalign.exe" @('-P','16','-f','4',"$work/unsigned.apk","$work/aligned.apk")
@@ -231,9 +301,19 @@ try {
     try {
         $entries = @($archive.Entries | ForEach-Object FullName)
         if ('lib/arm64-v8a/libzakuro_android.so' -notin $entries) { throw 'Native library missing' }
-        $allowedAssets = @('assets/licenses/ADRENOTOOLS.txt','assets/licenses/LINKERNSBYPASS.txt','assets/licenses/LSFG.txt','assets/licenses/ZAKURO.txt')
-        # ExaltDS's compiler kit (headers and runtime only: no game data)
-        if ($Flavor -eq 'exalt') { $allowedAssets += @('assets/clang-kit.zip','assets/licenses/LLVM.txt','assets/licenses/EXALT-MODS.txt','assets/cart/cart3ds.mesh','assets/cart/body.png','assets/licenses/3DS-CARTRIDGE-MODEL.txt') }
+        $allowedAssets = @('assets/licenses/ADRENOTOOLS.txt','assets/licenses/LINKERNSBYPASS.txt','assets/licenses/LSFG.txt','assets/licenses/ZAKURO.txt',
+            'assets/licenses/RUST-CRATES.txt','assets/licenses/ORAS-MODS-NOTICE.txt','assets/licenses/GPL-3.0.txt')
+        # the compiler kit (headers and runtime only: no game data), and EmblemDS's picker cartridge
+        if ($compilerKit) { $allowedAssets += @('assets/clang-kit.zip','assets/licenses/LLVM.txt','assets/licenses/CLANG-KIT-LIBRARIES.txt','assets/licenses/EXALT-MODS.txt') }
+        if ($Flavor -eq 'exalt') {
+            $allowedAssets += @('assets/cart/cart3ds.mesh','assets/cart/body.png','assets/licenses/3DS-CARTRIDGE-MODEL.txt','assets/licenses/CIA3DS.txt','assets/licenses/CAL-SANS-UI.txt',
+                'assets/licenses/THIRD_PARTY_NOTICES.md','assets/compat/COMPATIBILITY.md')
+            $allowedAssets += 'assets/licenses/MENU-MUSIC.txt'
+            if ('lib/arm64-v8a/libcia3ds.so' -notin $entries) { throw 'Update decryption missing: libcia3ds.so' }
+            foreach ($folder in $pickerAssetFolders) {
+                $allowedAssets += @(Get-ChildItem -File -LiteralPath "$repo/android/exalt/assets/$folder" | ForEach-Object { "assets/$folder/$($_.Name)" })
+            }
+        }
         if ($FFmpeg) {
             $allowedAssets += 'assets/licenses/FFMPEG.txt'
             foreach ($library in @('libexalt_ffmpeg.so','libavutil.so','libswscale.so','libavcodec.so','libavformat.so','libavfilter.so')) {

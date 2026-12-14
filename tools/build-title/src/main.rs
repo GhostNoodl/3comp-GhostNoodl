@@ -30,8 +30,9 @@ fn run() -> Result<(), String> {
         Some(data) => {
             let data = PathBuf::from(data);
             let mut title = zakuro_fs::Title::load(&rom).map_err(|error| error.to_string())?;
-            let exheader = zakuro_core::mods::exheader(&title, &data).map(|(bytes, _)| bytes);
-            zakuro_core::mods::lay(&mut title, Some(&data));
+            let exheader = zakuro_core::mods::exheader(&title, &data).map_err(|error| error.to_string())?
+                .map(|(bytes, _)| bytes);
+            zakuro_core::mods::lay(&mut title, Some(&data)).map_err(|error| error.to_string())?;
             let (code, modded) = zakuro_core::mods::code(&title, Some(&data)).map_err(|error| error.to_string())?;
             if !modded { return Err(format!("No code mod for this game in {}", data.display())); }
             (Some(code), exheader)

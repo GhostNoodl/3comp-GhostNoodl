@@ -112,6 +112,10 @@ pub struct GpuScreen {
     /// which filtering keeps within.
     pub(crate) area: [f32; 4],
     pub(crate) bounds: [f32; 4],
+    /// the image holds the screen turned a quarter and flipped, the way a surface holds it, and
+    /// area and bounds are in its coordinates: the presenter turns its texture coordinates
+    /// (u, v) into (1 - v, 1 - u), see present.vert.
+    pub(crate) transposed: bool,
 }
 
 impl GpuScreen {
@@ -193,6 +197,10 @@ pub enum ScreenLayout {
     BottomOnly,
     /// the top screen big, the bottom one small at its lower right.
     LargeTop,
+    /// the top screen alone, filling the window, with the bottom screen shown
+    /// over its lower middle while bottom is set (a popup the player opens to
+    /// touch it). the bottom screen takes touch only while it shows.
+    OneScreen { bottom: bool },
 }
 
 /// the Orientation of both screens. north is up
@@ -246,6 +254,11 @@ impl ScreenFilter {
 }
 
 impl ScreenLayout {
+    /// whether the bottom screen floats over the top one.
+    pub fn floats_bottom(self) -> bool {
+        self == ScreenLayout::OneScreen { bottom: true }
+    }
+
     /// the size the screens take up together at the console's resolution,
     /// with the top screen top_width wide.
     pub fn size(self, top_width: f32) -> (u32, u32) {
@@ -257,7 +270,7 @@ impl ScreenLayout {
         match self {
             ScreenLayout::Stacked => (top_width.max(320.0), 480.0),
             ScreenLayout::SideBySide => (top_width + 320.0, 240.0),
-            ScreenLayout::TopOnly => (top_width, 240.0),
+            ScreenLayout::TopOnly | ScreenLayout::OneScreen { .. } => (top_width, 240.0),
             ScreenLayout::BottomOnly => (320.0, 240.0),
             ScreenLayout::LargeTop => (top_width + LARGE_TOP_BOTTOM.0 as f32, 240.0),
         }
@@ -271,6 +284,14 @@ pub const TOP_WIDTH: f32 = 400.0;
 
 /// the bottom screen's size next to the big top one, half the console's.
 const LARGE_TOP_BOTTOM: (u32, u32) = (160, 120);
+
+/// the one-screen popup's height as a share of the top screen's: big enough
+/// to touch comfortably on a phone, leaving the top screen's edges in view.
+const ONE_SCREEN_POPUP: f32 = 0.75;
+
+/// how dark the top screen goes under the one-screen popup, as a black veil's
+/// alpha: the popup reads as a window over it (PokeDaisy's dim, 0x99 of 0xFF).
+pub(crate) const FLOAT_VEIL: f32 = 0.6;
 
 /// works out where the screens go inside a window, keeping the 3DS's
 /// aspect ratio, or the top screen top_w wide, rotating and centring them, scaled by
@@ -321,7 +342,20 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout, 
                 height: 240.0 * small,
             })
         }
-        ScreenLayout::TopOnly => None,
+        ScreenLayout::TopOnly | ScreenLayout::OneScreen { bottom: false } => None,
+        ScreenLayout::OneScreen { bottom: true } => {
+            // centred over the top screen's lower edge, a whole number of
+            // the console's pixels when the screens are scaled by whole numbers
+            let popup = ONE_SCREEN_POPUP * scale;
+            let small = if integer && popup >= 1.0 { popup.floor() } else { popup };
+            let x = (top_w * scale - 320.0 * small) / 2.0;
+            Some(Viewport {
+                x: if integer { x.floor() } else { x },
+                y: 240.0 * scale - 240.0 * small,
+                width: 320.0 * small,
+                height: 240.0 * small,
+            })
+        }
         ScreenLayout::BottomOnly => Some(Viewport {
             x: 0.0,
             y: 0.0,
@@ -445,6 +479,20 @@ pub fn dock_bottom(places: &mut [(Viewport, Shown)], window_height: u32) {
     }
 }
 
+/// In a portrait window, moves the screens up to the window's top edge, so that the space left over is in one piece at
+/// the bottom (ExaltDS's touch controls go there). A landscape window is left as it is. Shared by drawing and touch.
+pub fn dock_top(places: &mut [(Viewport, Shown)], window_width: u32, window_height: u32) {
+    if window_height <= window_width {
+        return;
+    }
+    let top = places.iter().map(|(v, _)| v.y).fold(f32::INFINITY, f32::min);
+    if top.is_finite() && top > 0.0 {
+        for (v, _) in places {
+            v.y -= top;
+        }
+    }
+}
+
 /// Presentation geometry shared by Vulkan drawing and frontend touch hit tests.
 /// Stretch fills the display with the arrangement's bounding rectangle.
 pub fn place_configured(window_width: u32, window_height: u32, arrangement: ScreenLayout, orientation: ScreenOrientation, top_width: f32, integer: bool, stereo: Stereo, right: bool, stretch: bool, swap: bool) -> Vec<(Viewport, Shown)> {
@@ -496,6 +544,58 @@ pub fn place_configured(window_width: u32, window_height: u32, arrangement: Scre
     places
 }
 
+/// a piece of the bottom screen drawn over the top one, as a button of its
+/// own: where it is cut from, in the bottom screen's pixels (x, y, width,
+/// height of its 320x240), and where it goes, as shares of the top screen's
+/// place (x, y, width, height). touching it touches the same spot of the piece
+/// on the bottom screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Panel {
+    pub source: [f32; 4],
+    pub place: [f32; 4],
+}
+
+impl Panel {
+    /// where it goes in the window, over a top screen placed at top.
+    pub fn viewport(&self, top: Viewport) -> Viewport {
+        let [x, y, width, height] = self.place;
+        Viewport { x: top.x + x * top.width, y: top.y + y * top.height, width: width * top.width, height: height * top.height }
+    }
+
+    /// the piece as shares of the bottom screen, left, top, right, bottom.
+    pub fn source_rect(&self) -> [f32; 4] {
+        let [x, y, width, height] = self.source;
+        [x / 320.0, y / 240.0, (x + width) / 320.0, (y + height) / 240.0]
+    }
+}
+
+/// the bottom screen's pixel a window point over one of the panels touches,
+/// the last drawn (the topmost) first. top is where the top screen is drawn.
+pub fn panel_touch(top: Viewport, panels: &[Panel], x: f32, y: f32) -> Option<(u16, u16)> {
+    panels.iter().rev().find_map(|panel| {
+        let place = panel.viewport(top);
+        let (u, v) = ((x - place.x) / place.width, (y - place.y) / place.height);
+        ((0.0..1.0).contains(&u) && (0.0..1.0).contains(&v)).then(|| {
+            let [left, up, width, height] = panel.source;
+            (((left + u * width) as u16).min(319), ((up + v * height) as u16).min(239))
+        })
+    })
+}
+
+/// the texture coordinates of part of a screen whose whole lies at area
+/// (corner, size, then the inset bounds samples keep within), part given as
+/// shares of the upright screen, left, top, right, bottom. a transposed
+/// image holds the screen at (1 - v, 1 - u), as the present shader reads it.
+#[cfg(any(feature = "vulkan", test))]
+pub(crate) fn part_of(area: [f32; 8], transposed: bool, part: [f32; 4]) -> [f32; 8] {
+    let [u0, v0, u1, v1] = part;
+    let (a0, b0, a1, b1) = if transposed { (1.0 - v1, 1.0 - u1, 1.0 - v0, 1.0 - u0) } else { (u0, v0, u1, v1) };
+    let x = area[0] + a0 * area[2];
+    let y = area[1] + b0 * area[3];
+    let (width, height) = ((a1 - a0) * area[2], (b1 - b0) * area[3]);
+    [x, y, width, height, area[4].max(x), area[5].max(y), area[6].min(x + width), area[7].min(y + height)]
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PresentError {
     #[error("{0}")]
@@ -536,6 +636,10 @@ pub trait Presenter {
 
     /// how the 3D shows from the next frame on.
     fn set_stereo(&mut self, stereo: Stereo);
+
+    /// pieces of the bottom screen drawn over the top one from the next
+    /// frame on, none for nothing. drawn only with the screens upright.
+    fn set_panels(&mut self, panels: &[Panel]);
 }
 
 #[cfg(test)]
@@ -620,6 +724,8 @@ mod tests {
             (ScreenLayout::LargeTop, (Some((220.0, 380.0, 400.0, 240.0)), Some((620.0, 500.0, 160.0, 120.0)))),
             (ScreenLayout::TopOnly, (Some((100.0, 260.0, 800.0, 480.0)), None)),
             (ScreenLayout::BottomOnly, (None, Some((20.0, 140.0, 960.0, 720.0)))),
+            (ScreenLayout::OneScreen { bottom: false }, (Some((100.0, 260.0, 800.0, 480.0)), None)),
+            (ScreenLayout::OneScreen { bottom: true }, (Some((100.0, 260.0, 800.0, 480.0)), Some((340.0, 500.0, 320.0, 240.0)))),
         ] {
             let (top, bottom) = layout(1000, 1000, arrangement, ScreenOrientation::North, TOP_WIDTH, true);
             assert_eq!((top.map(bounds), bottom.map(bounds)), expected, "{arrangement:?}");
@@ -633,6 +739,61 @@ mod tests {
         let (top, bottom) = (top.unwrap(), bottom.unwrap());
         assert_eq!((top.x, top.y, top.width, top.height), (0.0, 0.0, 800.0, 480.0));
         assert_eq!((bottom.x, bottom.y, bottom.width, bottom.height), (800.0, 240.0, 320.0, 240.0));
+    }
+
+    /// one screen fills the window like the top screen alone, and its popup
+    /// sits over the top screen's lower middle, inside it.
+    #[test]
+    fn the_one_screen_popup_sits_inside_the_top_screen() {
+        let (top, bottom) = layout(1920, 1080, ScreenLayout::OneScreen { bottom: true }, ScreenOrientation::North, TOP_WIDTH, false);
+        let (top, bottom) = (top.unwrap(), bottom.unwrap());
+        assert_eq!(bounds(top), (60.0, 0.0, 1800.0, 1080.0));
+        assert_eq!(bounds(bottom), (420.0, 270.0, 1080.0, 810.0));
+        assert_eq!(layout(1920, 1080, ScreenLayout::OneScreen { bottom: false }, ScreenOrientation::North, TOP_WIDTH, false), (Some(top), None));
+        // drawn after the top screen, so it shows over it
+        let places = place(1920, 1080, ScreenLayout::OneScreen { bottom: true }, ScreenOrientation::North, TOP_WIDTH, false, Stereo::default(), false);
+        assert_eq!(places.iter().map(|(_, shown)| *shown).collect::<Vec<_>>(), [Shown::Top, Shown::Bottom]);
+        // a 16:9 top screen keeps the popup centred over it
+        let wide = 240.0 * 16.0 / 9.0;
+        let (top, bottom) = layout(1920, 1080, ScreenLayout::OneScreen { bottom: true }, ScreenOrientation::North, wide, false);
+        let (top, bottom) = (top.unwrap(), bottom.unwrap());
+        assert!(((top.x + top.width / 2.0) - (bottom.x + bottom.width / 2.0)).abs() < 0.01);
+        assert!(bottom.y + bottom.height <= top.y + top.height + 0.01);
+    }
+
+    #[test]
+    fn panels_take_their_share_of_the_top_screen_and_touch_their_piece() {
+        let top = Viewport { x: 100.0, y: 0.0, width: 800.0, height: 480.0 };
+        let panels = [
+            Panel { source: [110.0, 88.0, 100.0, 24.0], place: [0.5, 0.5, 0.25, 0.1] },
+            // a later panel over the first is touched first
+            Panel { source: [0.0, 200.0, 60.0, 30.0], place: [0.5, 0.5, 0.05, 0.05] },
+        ];
+        assert_eq!(bounds(panels[0].viewport(top)), (500.0, 240.0, 200.0, 48.0));
+        // the middle of the first panel is the middle of its piece
+        assert_eq!(panel_touch(top, &panels[..1], 600.0, 264.0), Some((160, 100)));
+        assert_eq!(panel_touch(top, &panels, 501.0, 241.0), Some((1, 201)));
+        assert_eq!(panel_touch(top, &panels, 499.0, 264.0), None);
+        assert_eq!(panel_touch(top, &panels, 600.0, 288.0), None);
+    }
+
+    #[test]
+    fn a_part_of_a_screen_maps_into_its_area_upright_or_transposed() {
+        // the whole image, a quarter of the screen at its lower right
+        let whole = [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0];
+        assert_eq!(part_of(whole, false, [0.5, 0.5, 1.0, 1.0]), [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 1.0, 1.0]);
+        // transposed, the screen's (u, v) is the image's (1 - v, 1 - u): its lower right is the image's top left
+        assert_eq!(part_of(whole, true, [0.5, 0.5, 1.0, 1.0]), [0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.5, 0.5]);
+        // a screen in part of a bigger image, its bounds kept
+        let area = [0.25, 0.0, 0.5, 0.5, 0.26, 0.01, 0.74, 0.49];
+        let part = part_of(area, false, [0.0, 0.0, 0.5, 1.0]);
+        assert_eq!(part, [0.25, 0.0, 0.25, 0.5, 0.26, 0.01, 0.5, 0.49]);
+        // the shader's at = area.xy + uv * area.zw, with the vertex shader's transposed uv = (1 - y, 1 - x):
+        // the part's top left (x, y) = (0, 0) samples the screen's (u0, v0)
+        let transposed = part_of(whole, true, [0.25, 0.5, 0.75, 1.0]);
+        let at = |x: f32, y: f32| (transposed[0] + (1.0 - y) * transposed[2], transposed[1] + (1.0 - x) * transposed[3]);
+        assert_eq!(at(0.0, 0.0), (1.0 - 0.5, 1.0 - 0.25));
+        assert_eq!(at(1.0, 1.0), (1.0 - 1.0, 1.0 - 0.75));
     }
 
     /// a wider top screen fills a window of its shape, and the screens
@@ -781,7 +942,7 @@ mod tests {
 
     #[test]
     fn configured_geometry_stays_inside_the_window_for_all_arrangements() {
-        for arrangement in [ScreenLayout::Stacked, ScreenLayout::SideBySide, ScreenLayout::LargeTop, ScreenLayout::TopOnly, ScreenLayout::BottomOnly] {
+        for arrangement in [ScreenLayout::Stacked, ScreenLayout::SideBySide, ScreenLayout::LargeTop, ScreenLayout::TopOnly, ScreenLayout::BottomOnly, ScreenLayout::OneScreen { bottom: false }, ScreenLayout::OneScreen { bottom: true }] {
             for mode in [StereoMode::Off, StereoMode::Anaglyph, StereoMode::SideBySide, StereoMode::HalfSideBySide, StereoMode::Interlaced] {
                 for swap in [false, true] { for stretch in [false, true] {
                     let places = place_configured(1280, 720, arrangement, ScreenOrientation::North, 560.0, true, Stereo { mode, swap: true }, true, stretch, swap);

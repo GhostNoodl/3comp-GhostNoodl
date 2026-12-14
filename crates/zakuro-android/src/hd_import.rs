@@ -33,7 +33,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use jni::objects::{JClass, JString};
-use jni::sys::{jint, jstring};
+use jni::sys::{jboolean, jint, jstring};
 use jni::JNIEnv;
 use ndk::media::media_codec::{DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec, MediaCodecDirection};
 use ndk::media::media_format::MediaFormat;
@@ -764,12 +764,35 @@ impl Encoder {
 
 // ---- the whole import ----
 
+fn crop_rect((x, y, width, height): (f64, f64, f64, f64), frame_width: usize, frame_height: usize) -> (usize, usize, usize, usize) {
+    let even = |size: f64, frame: usize| ((size / 2.0).round() as usize).clamp(1, frame / 2) * 2;
+    let width = even(width, frame_width);
+    let height = even(height, frame_height);
+    let x = (x.round() as usize).min(frame_width - width);
+    let y = (y.round() as usize).min(frame_height - height);
+    (x, y, width, height)
+}
+
+#[cfg(test)]
+mod crop_tests {
+    use super::crop_rect;
+
+    #[test]
+    fn crop_dimensions_and_offsets_stay_inside_the_video() {
+        assert_eq!(crop_rect((0.0, 0.0, 1920.0 * 1.03, 1080.0 * 1.03), 1920, 1080), (0, 0, 1920, 1080));
+        assert_eq!(crop_rect((-12.4, 5.6, 1925.0, 1082.0), 1920, 1080), (0, 0, 1920, 1080));
+        assert_eq!(crop_rect((6.0, 7.0, 853.0, 481.0), 853, 481), (1, 1, 852, 480));
+        assert_eq!(crop_rect((-10.0, 1000.0, 400.0, 240.0), 853, 481), (0, 241, 400, 240));
+        assert_eq!(crop_rect((0.0, 0.0, 1.0, 1.0), 2, 2), (0, 0, 2, 2));
+    }
+}
+
 fn import(rom: &Path, video: BorrowedFd, out: &Path, cache: &Path) -> Result<String, String> {
     let started = std::time::Instant::now();
     ffmpeg()?;
     status("Reading your video…");
     let v = info(video)?;
-    if v.width == 0 || v.height == 0 || v.fps <= 0.0 {
+    if v.width < 2 || v.height < 2 || v.fps <= 0.0 {
         return Err("The video's size or frame rate can't be read.".into());
     }
     log::info!("HD movie import: {}x{}, {} pictures a second{}, {:.0} s", v.width, v.height, v.fps, if v.interlaced { " (deinterlaced)" } else { "" }, v.seconds);
@@ -780,9 +803,9 @@ fn import(rom: &Path, video: BorrowedFd, out: &Path, cache: &Path) -> Result<Str
         return Err("None of the game's movies were found in this video.".into());
     }
     status("Measuring how the picture sits in your video…");
-    let (x, y, sw, sh) = refine(&game, video, pre, &v, &located)?;
-    let even = |v: f64| ((v / 2.0).round() as usize * 2).max(2);
-    let crop = format!("{pre}crop={}:{}:{}:{}", even(sw), even(sh), x.round().max(0.0) as usize, y.round().max(0.0) as usize);
+    let rect = refine(&game, video, pre, &v, &located)?;
+    let (x, y, width, height) = crop_rect(rect, v.width, v.height);
+    let crop = format!("{pre}crop={width}:{height}:{x}:{y}");
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let mut index = Vec::new();
     let (mut total_hd, mut total_pairs, mut found) = (0usize, 0usize, 0usize);
@@ -923,7 +946,6 @@ pub extern "system" fn Java_io_github_zakuro_android_ExaltMovies_nativeImport<'a
     cache: JString<'a>,
 ) -> jstring {
     crate::platform::init_log();
-    CANCEL.store(false, Ordering::Release);
     let [rom, out, cache] = [&rom, &out, &cache].map(|s| PathBuf::from(string(&mut env, s)));
     let result = if video < 0 {
         Err(format!("The video can't be read: no file descriptor ({video})."))
@@ -950,8 +972,8 @@ pub extern "system" fn Java_io_github_zakuro_android_ExaltMovies_nativeStatus<'a
 }
 
 #[no_mangle]
-pub extern "system" fn Java_io_github_zakuro_android_ExaltMovies_nativeCancel<'a>(_: JNIEnv<'a>, _: JClass<'a>) {
-    CANCEL.store(true, Ordering::Release);
+pub extern "system" fn Java_io_github_zakuro_android_ExaltMovies_nativeSetCancel<'a>(_: JNIEnv<'a>, _: JClass<'a>, stop: jboolean) {
+    CANCEL.store(stop != 0, Ordering::Release);
 }
 
 /// null when this build can import HD movies, else why not.
