@@ -1164,9 +1164,44 @@ public final class GamePicker extends Activity implements DisplayManager.Display
             noteText.setPadding(dp(context, 4), dp(context, 14), dp(context, 4), dp(context, 4)); // clear of the cursor's glow
             listColumn.addView(noteText);
         }
+        fillFork(context);
         heading(context, "Starting", "picker/icon_options.png");
         setting(context, "Automatically start the last game on boot", EmblemGames.autoStart(this) ? "On" : "Off", () -> {
             EmblemGames.setAutoStart(this, !EmblemGames.autoStart(this));
+            fillWindow();
+        });
+    }
+
+    /**
+     * Fork: setting up a folder of games (BatchSetup), the settings changed for every game at once (GlobalSettings),
+     * and whether mods and HD textures may be looked up online (ModSearch).
+     */
+    private void fillFork(Context context) {
+        heading(context, "Games", "picker/icon_storage.png");
+        action(context, "Set up a folder of games", () -> {
+            if (menus.busy()) { showNote("Wait for the import or restore to finish."); return; }
+            startActivity(new Intent(this, ExaltHome.class).putExtra(ExaltHome.EXTRA_BATCH, true));
+            finish();
+        });
+        setting(context, "Look for mods and HD textures online", GlobalSettings.onlineLookup(this) ? "On" : "Off", () -> {
+            GlobalSettings.setOnlineLookup(this, !GlobalSettings.onlineLookup(this));
+            fillWindow();
+        });
+
+        heading(context, "All games", "picker/icon_options.png");
+        GlobalSettings.Snapshot all = new GlobalSettings.Snapshot(this);
+        TextView about = Glass.label(context, look, "A change here goes to every game that is set up (" + all.games() + ") and to games set up later. "
+                + "It applies the next time a game starts; a game can still be changed by itself.", 13, Glass.REGULAR, look.muted);
+        about.setPadding(dp(context, 4), dp(context, 6), dp(context, 4), dp(context, 6));
+        listColumn.addView(about);
+        for (GlobalSettings.Toggle toggle : GlobalSettings.ALL) {
+            setting(context, toggle.label, all.state(toggle), () -> {
+                GlobalSettings.apply(this, toggle, all.next(toggle));
+                fillWindow();
+            });
+        }
+        if (GlobalSettings.anyChosen(this)) action(context, "New games: use 3comp's own settings again", () -> {
+            GlobalSettings.forget(this);
             fillWindow();
         });
     }

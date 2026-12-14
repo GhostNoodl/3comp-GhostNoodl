@@ -392,6 +392,12 @@ final class SetupWizard {
             say("Choose your own copy of the game: a decrypted .3ds, .cci or .cia file. 3comp reads which game it is and whether "
                     + "it has been tested.");
             action("Choose the game file", true, v -> host.pickFile(PICK_GAME));
+            // fork: several games at once (BatchSetup)
+            if (request.expected == null) {
+                heading("Several games at once");
+                say("Choose the folder your games are in: 3comp finds every game in it and sets up the ones you tick, one after another.");
+                action("Set up a folder of games", v -> host.openBatch());
+            }
             return "no file";
         }
         heading(ExaltSetup.displayName(host, request.rom));

@@ -737,6 +737,8 @@ final class Exalt {
             if (game.noGlow) s.enhancements.add("No glow");
             if (game.combat.length > 0) setCombat(s, game, 1);
         }
+        // fork: what the player chose for all games wins over these
+        GlobalSettings.applyChosen(c, s, game);
         s.save(c);
         prefs(c).edit().putBoolean(id + ".defaults", true).commit();
     }

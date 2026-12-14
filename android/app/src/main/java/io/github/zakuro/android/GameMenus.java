@@ -69,6 +69,25 @@ final class GameMenus {
     private ModImport.Answer pendingImport;
     /** A closing window invalidates any later questions from that import. */
     private int windowGeneration;
+    /** Fork: the list of a game's mods on GameBanana, open in the Mods window in place of its own lines (null: closed). */
+    private Online online;
+
+    /** What the online list shows: the game's page, its mods, and the mod or the choice of page that is open. */
+    private static final class Online {
+        final String game;
+        ModSearch.Site site;
+        /** the search words, or null for the page's HD texture packs and all its mods */
+        String words;
+        List<ModSearch.Mod> packs = new ArrayList<>(), mods = new ArrayList<>();
+        int page = 1;
+        boolean more;
+        /** a mod opened: its files */
+        ModSearch.Mod mod;
+        List<ModSearch.Download> files;
+        /** choosing the game's page among these */
+        List<ModSearch.Site> sites;
+        Online(String game) { this.game = game; }
+    }
 
     GameMenus(Host host) { this.host = host; }
 
@@ -79,6 +98,7 @@ final class GameMenus {
     void reset() {
         windowGeneration++;
         removing = false;
+        online = null;
         dismissQuestion();
     }
 
@@ -86,6 +106,11 @@ final class GameMenus {
     boolean back() {
         if (question != null) dismissQuestion();
         else if (removing) removing = false;
+        else if (online != null) {
+            // out of a mod's files or the choice of page to the list, then out of the list
+            if (online.files != null || online.sites != null) { online.mod = null; online.files = null; online.sites = null; }
+            else online = null;
+        }
         else return false;
         host.refresh();
         return true;
@@ -169,6 +194,7 @@ final class GameMenus {
     void fillMods(Lines out, String id) {
         if (fillState(out, id)) return;
         Context c = host.activity();
+        if (online != null && online.game.equals(id)) { fillOnline(out, id); return; }
         List<Exalt.Layer> mods = Exalt.list(c, id);
         out.heading("Mods", "picker/icon_mods.png");
         if (removing) {
@@ -193,6 +219,10 @@ final class GameMenus {
         out.action("Import from folder", () -> pick(id, new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION), PICK_MOD_FOLDER));
         if (!mods.isEmpty()) out.action("Remove a mod", () -> { removing = true; host.refresh(); });
+
+        out.heading("Find online", "picker/icon_update.png");
+        if (GlobalSettings.onlineLookup(c)) out.action("Find mods and HD textures on GameBanana", () -> openOnline(id, null));
+        else out.say("Looking online is switched off: see the game list's settings.");
 
         out.heading("HD textures", "picker/icon_hd_textures.png");
         if (hasTextures(c, id)) {
@@ -423,7 +453,10 @@ final class GameMenus {
         return true;
     }
 
-    private void importMods(String id, List<Uri> uris, boolean zip) {
+    private void importMods(String id, List<Uri> uris, boolean zip) { importMods(id, uris, zip, null); }
+
+    /** after: run once the import has finished, whatever came of it (null: nothing). */
+    private void importMods(String id, List<Uri> uris, boolean zip, Runnable after) {
         if (doing != null) return;
         doing = "Checking…";
         host.refresh();
@@ -445,6 +478,7 @@ final class GameMenus {
             }
 
             @Override public void finished(List<String> messages, boolean imported, boolean failed) {
+                if (after != null) after.run();
                 doing = null;
                 say(id, String.join("\n", messages) + (imported && !failed ? "\nIt applies the next time the game starts." : ""));
                 host.refresh();
@@ -470,5 +504,203 @@ final class GameMenus {
                 main.post(() -> { doing = null; stop = null; say(id, message); host.refresh(); });
             }
         });
+    }
+
+    // --- fork: mods and HD textures found online (ModSearch) ------------------------------------------------
+
+    /** The online list: a mod's files, the choice of the game's page, or the page's HD texture packs and mods. */
+    private void fillOnline(Lines out, String id) {
+        Online o = online;
+        if (o.files != null) {
+            out.heading(o.mod.name, "picker/icon_mods.png");
+            out.say((o.mod.author.isEmpty() ? "" : "By " + o.mod.author + ". ") + (o.mod.category.isEmpty() ? "" : o.mod.category + ". ")
+                    + "Choose the file to download and add. Mods are made by other players for a console or for Citra: one may not "
+                    + "fit this release of the game or 3comp.");
+            if (o.files.isEmpty()) out.say("This mod has no file to download here: its page may link to one kept elsewhere.");
+            for (ModSearch.Download file : o.files) {
+                out.action(file.line() + (file.clean ? "" : "  ·  flagged by GameBanana's scan"), () -> askDownload(id, file));
+                if (!file.description.isEmpty()) out.say(file.description);
+            }
+            out.action("Open its page in the browser", () -> browse(id, o.mod.url()));
+            out.action("Back to the list", () -> { o.mod = null; o.files = null; host.refresh(); });
+            return;
+        }
+        if (o.sites != null) {
+            out.heading("Which game on GameBanana?", "picker/icon_update.png");
+            if (o.sites.isEmpty()) out.say("No game was found by those words.");
+            for (ModSearch.Site site : o.sites) out.action(site.name, () -> {
+                ModSearch.remember(host.activity(), id, site);
+                openOnline(id, null);
+            });
+            out.action("Search by other words", () -> askWords("Find the game on GameBanana", EmblemGames.entry(id).name, words -> findSites(id, words)));
+            out.action("Back", () -> { if (o.site == null) online = null; else o.sites = null; host.refresh(); });
+            return;
+        }
+        out.heading("GameBanana  ·  " + o.site.name, "picker/icon_update.png");
+        if (o.words != null) out.say("Mods found for “" + o.words + "”.");
+        else if (!o.packs.isEmpty()) {
+            out.say("HD texture packs");
+            for (ModSearch.Mod mod : o.packs) out.action(mod.line(), () -> openMod(id, mod));
+            out.say("Other mods");
+        }
+        if (o.mods.isEmpty() && o.packs.isEmpty()) out.say(o.words != null ? "Nothing found." : "GameBanana has no mods for this game.");
+        for (ModSearch.Mod mod : o.mods) out.action(mod.line(), () -> openMod(id, mod));
+        if (o.more) out.action("More", () -> moreOnline(id));
+        out.action("Search by words", () -> askWords("Search " + o.site.name + "'s mods", "", words -> openOnline(id, words)));
+        if (o.words != null) out.action("All mods", () -> openOnline(id, null));
+        out.action("Not the right game? Choose another", () -> findSites(id, EmblemGames.entry(id).name));
+        out.action("Close the online list", () -> { online = null; host.refresh(); });
+    }
+
+    private static String reason(Exception e) { return e.getMessage() == null ? e.toString() : e.getMessage(); }
+
+    /**
+     * Runs a lookup on a worker and puts what it found into the list on the main thread, if the window is still the
+     * one it was started from. The window shows doingText meanwhile.
+     */
+    private interface Lookup { Runnable find() throws Exception; }
+
+    private void lookup(String id, String doingText, Lookup work) {
+        if (doing != null) return;
+        int opened = windowGeneration;
+        run(id, doingText, () -> {
+            Runnable found = work.find();
+            main.post(() -> { if (opened == windowGeneration) found.run(); });
+            return null;
+        });
+    }
+
+    /** Opens the list for the game: its page's HD texture packs and mods, or what a search for the words finds. */
+    private void openOnline(String id, String words) {
+        Context c = host.activity().getApplicationContext();
+        lookup(id, "Asking GameBanana…", () -> {
+            ModSearch.Site site = ModSearch.site(c, id);
+            if (site == null) {
+                List<ModSearch.Site> sites = ModSearch.searchSites(EmblemGames.entry(id).name);
+                return () -> { Online o = new Online(id); o.sites = sites; online = o; };
+            }
+            Online o = new Online(id);
+            o.site = site;
+            o.words = words;
+            if (words == null) {
+                o.packs = ModSearch.texturePacks(site);
+                ModSearch.Page page = ModSearch.browse(site, 1);
+                for (ModSearch.Mod mod : page.mods) if (!contains(o.packs, mod)) o.mods.add(mod);
+                o.more = page.more;
+            } else {
+                ModSearch.Page page = ModSearch.search(site, words, 1);
+                o.mods = page.mods;
+                o.more = page.more;
+            }
+            return () -> online = o;
+        });
+    }
+
+    private static boolean contains(List<ModSearch.Mod> mods, ModSearch.Mod mod) {
+        for (ModSearch.Mod m : mods) if (m.id == mod.id) return true;
+        return false;
+    }
+
+    private void moreOnline(String id) {
+        Online o = online;
+        if (o == null || o.site == null) return;
+        int next = o.page + 1;
+        lookup(id, "Asking GameBanana…", () -> {
+            ModSearch.Page page = o.words == null ? ModSearch.browse(o.site, next) : ModSearch.search(o.site, o.words, next);
+            return () -> {
+                if (online != o) return;
+                for (ModSearch.Mod mod : page.mods) if (!contains(o.packs, mod) && !contains(o.mods, mod)) o.mods.add(mod);
+                o.page = next;
+                o.more = page.more && !page.mods.isEmpty();
+            };
+        });
+    }
+
+    private void openMod(String id, ModSearch.Mod mod) {
+        Online o = online;
+        if (o == null) return;
+        lookup(id, "Asking GameBanana…", () -> {
+            List<ModSearch.Download> files = ModSearch.files(mod);
+            return () -> { if (online == o) { o.mod = mod; o.files = files; } };
+        });
+    }
+
+    private void findSites(String id, String words) {
+        Online o = online != null ? online : new Online(id);
+        lookup(id, "Asking GameBanana…", () -> {
+            List<ModSearch.Site> sites = ModSearch.searchSites(words);
+            return () -> { o.sites = sites; o.mod = null; o.files = null; online = o; };
+        });
+    }
+
+    private interface Words { void typed(String words); }
+
+    /** Asks for search words in a small dialog (the keyboard comes up for it). */
+    private void askWords(String title, String start, Words then) {
+        Activity activity = host.activity();
+        android.widget.EditText input = new android.widget.EditText(activity);
+        input.setSingleLine(true);
+        input.setText(start);
+        input.setSelectAllOnFocus(true);
+        input.setFilters(new android.text.InputFilter[] {new android.text.InputFilter.LengthFilter(60)});
+        android.widget.FrameLayout holder = new android.widget.FrameLayout(activity);
+        int pad = Glass.dp(activity, 20);
+        holder.setPadding(pad, pad / 2, pad, 0);
+        holder.addView(input);
+        Palette.question(activity, false).setTitle(title).setView(holder)
+                .setPositiveButton("Search", (d, w) -> {
+                    String words = input.getText().toString().trim();
+                    if (words.length() >= 2) then.typed(words);
+                    else { say(online == null ? null : online.game, "Type at least two letters."); host.refresh(); }
+                })
+                .setNegativeButton("Cancel", null).show();
+    }
+
+    private void browse(String id, String url) {
+        try { host.activity().startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))); }
+        catch (ActivityNotFoundException e) { say(id, "No browser is available. The page is " + url); host.refresh(); }
+    }
+
+    private void askDownload(String id, ModSearch.Download file) {
+        if (!file.clean) { say(id, file.file + " was flagged by GameBanana's own scan, so 3comp does not download it."); host.refresh(); return; }
+        if (!file.supported()) { say(id, file.file + " is not a ZIP or 7z archive. Download it in a browser, unpack it and import its folder."); host.refresh(); return; }
+        if (file.size > ModSearch.MAX_DOWNLOAD) { say(id, file.file + " is too large to download here. Download it in a browser and import the file."); host.refresh(); return; }
+        ask("Download " + file.line() + " from GameBanana and add it to " + EmblemGames.entry(id).name + "? It is checked as an archive you "
+                + "pick yourself is. A mod that changes the game's code needs the code rebuilt, and can be switched off under Mods.",
+                new String[] {"Download and add", "Cancel"}, new Runnable[] {() -> download(id, file), null});
+    }
+
+    /** Downloads the file (with its progress and Stop), then hands it to the usual import, which says what it added. */
+    private void download(String id, ModSearch.Download file) {
+        if (doing != null) return;
+        Context c = host.activity().getApplicationContext();
+        java.util.concurrent.atomic.AtomicBoolean stopped = new java.util.concurrent.atomic.AtomicBoolean();
+        doing = "Downloading " + file.file + "…";
+        stop = () -> { stopped.set(true); status("Stopping…"); };
+        host.refresh();
+        int opened = windowGeneration;
+        new Thread(() -> {
+            File got = null;
+            String problem = null;
+            try {
+                got = ModSearch.download(c, file, new ModSearch.Progress() {
+                    @Override public void say(String text) { main.post(() -> { if (stop != null && !stopped.get()) status(text); }); }
+                    @Override public boolean cancelled() { return stopped.get(); }
+                });
+            } catch (Exception e) {
+                Log.w(TAG, "Downloading " + file.url + " for " + id, e);
+                problem = stopped.get() ? "Download stopped." : "Download failed: " + reason(e);
+            }
+            File archive = got;
+            String why = problem;
+            main.post(() -> {
+                doing = null; stop = null;
+                if (archive == null) { say(id, why); host.refresh(); return; }
+                // the window closed or moved to another game meanwhile: nothing is added behind the player's back
+                if (opened != windowGeneration) { ModSearch.clear(c); host.refresh(); return; }
+                if (online != null) { online.mod = null; online.files = null; }
+                importMods(id, java.util.Collections.singletonList(Uri.fromFile(archive)), true, () -> ModSearch.clear(c));
+            });
+        }, "emblem-mod-download").start();
     }
 }

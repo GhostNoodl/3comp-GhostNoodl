@@ -114,6 +114,8 @@ final class GameImport {
     }
     /** The picked document's name, or "" when the provider gives none. */
     static String documentName(ContentResolver resolver, Uri uri) {
+        // fork: an archive 3comp downloaded itself (ModSearch) is a plain file in its cache, not a picked document
+        if ("file".equals(uri.getScheme()) && uri.getPath() != null) return new File(uri.getPath()).getName();
         try (Cursor cursor = resolver.query(uri, new String[]{android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
             return cursor != null && cursor.moveToFirst() && !cursor.isNull(0) ? cursor.getString(0) : "";
         } catch (Exception ignored) { return ""; }

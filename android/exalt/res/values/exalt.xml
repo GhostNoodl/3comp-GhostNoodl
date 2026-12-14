@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- the GitHub repository whose latest release the app updates from (owner/name); empty: no update checks -->
-    <string name="exalt_repo" translatable="false">teton-dev/3comp</string>
+    <!-- the GitHub repository whose latest release the app updates from (owner/name); empty: no update checks.
+         Fork: empty. This build is signed with its builder's own key, so Android would refuse teton-dev/3comp's release
+         APK over it; a new version of the fork is built and installed by hand (FORK.md). -->
+    <string name="exalt_repo" translatable="false"></string>
 </resources>
