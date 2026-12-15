@@ -71,6 +71,8 @@ final class SetupWizard {
         this.host = host; this.look = look;
         request.expected = expected;
         request.naga = true; // unless the player unticks it
+        // fork: a new game starts on the storage chosen for new games (the game list's settings)
+        request.toCard = expected == null && GlobalSettings.newGamesToCard(host);
     }
 
     // ---- what is kept while the page is made again (turned, or back from the background) ----

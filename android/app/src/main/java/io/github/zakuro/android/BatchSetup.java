@@ -25,7 +25,8 @@ import java.util.Locale;
  * Fork: setting up every game of a folder in one go. The player picks the folder their games are in; 3comp reads which
  * games it holds (LibraryScan), lists them with what it found for each (update, DLC, whether it is set up already), and
  * sets the ticked ones up one after another with the same setup a single game gets (ExaltSetup.run). A game that fails
- * is reported and the next one goes on.
+ * is reported and the next one goes on. The games a run hasn't done yet are kept (BatchQueue), so one that was
+ * stopped, or that the app was closed in, carries on from the start page.
  *
  * <p>ExaltHome is the activity it fills, as it is for SetupWizard: it opens the folder picker, runs the job (its Work,
  * which outlives the page) and passes its progress on. What was found is kept for as long as the app's process lives,
@@ -61,6 +62,8 @@ final class BatchSetup {
         /** the finished run: a line per game */
         volatile List<String> outcome;
         volatile String outcomeTitle;
+        /** when the run and its game began and when it last said something new (SystemClock.elapsedRealtime; 0: no run) */
+        volatile long runStarted, gameStarted, saidAt;
     }
 
     private static State kept; // main thread
@@ -77,10 +80,37 @@ final class BatchSetup {
     private LinearLayout footer;
     private ScrollView scroll;
     private Button go;
+    /** the working page's clock: how long the run, its game and its step have taken, so a slow build doesn't look stuck */
+    private TextView clock;
+    private final Runnable tick = new Runnable() {
+        @Override public void run() {
+            if (clock == null) return;
+            clock.setText(clockWords(android.os.SystemClock.elapsedRealtime(), state.runStarted, state.gameStarted, state.saidAt));
+            main.postDelayed(this, 1000);
+        }
+    };
+
+    private static String span(long ms) {
+        long s = Math.max(0, ms) / 1000;
+        return s >= 3600 ? s / 3600 + " h " + s % 3600 / 60 + " min" : s >= 60 ? s / 60 + " min " + s % 60 + " s" : s + " s";
+    }
+
+    /** The clock's line: the times a run has taken (each 0 when not known). */
+    static String clockWords(long now, long run, long game, long said) {
+        if (run == 0) return "";
+        String words = "Working for " + span(now - run);
+        if (game != 0) words += "  ·  this game for " + span(now - game);
+        if (said != 0 && now - said >= 60_000) words += "  ·  this step for " + span(now - said)
+                + "\nStill working: building a large game can stay on one step for 20 minutes or more.";
+        return words;
+    }
 
     BatchSetup(ExaltHome host, Glass.Look look) {
         this.host = host; this.look = look;
-        if (kept == null) kept = new State();
+        if (kept == null) {
+            kept = new State();
+            kept.toCard = GlobalSettings.newGamesToCard(host);
+        }
         state = kept;
     }
 
@@ -136,7 +166,11 @@ final class BatchSetup {
     }
 
     /** The page is gone (ExaltHome.onDestroy): the reading thread and a running job go on without it. */
-    void detach() { if (shown == this) shown = null; }
+    void detach() {
+        if (shown == this) shown = null;
+        main.removeCallbacks(tick);
+        clock = null;
+    }
 
     // ---- the pages ----
 
@@ -145,6 +179,8 @@ final class BatchSetup {
         content.removeAllViews();
         footer.removeAllViews();
         status = null; space = null; go = null;
+        main.removeCallbacks(tick);
+        clock = null;
         if (host.busy()) showWorking();
         else if (state.outcome != null) showOutcome();
         else if (state.scanning) showScanning();
@@ -236,11 +272,19 @@ final class BatchSetup {
                 + "until you press Set Up.");
         say("A game's update and DLC .cia files in the same folder are matched to it.");
         if (state.problem != null) notice(state.problem, look.danger());
-        Button choose = action("Choose the games folder", true, v -> host.pickLibrary());
+        BatchQueue.Saved left = BatchQueue.load(host);
+        Button carryOn = null;
+        if (left != null) {
+            int n = left.games.size();
+            notice("The last run didn't finish: " + n + (n == 1 ? " game is" : " games are") + " left (" + BatchQueue.names(left, 4) + ").", WARN);
+            carryOn = action(n == 1 ? "Carry on with the game left" : "Carry on with the " + n + " games left", true, v -> resume(left));
+            action("Forget the games left", false, v -> { BatchQueue.clear(host); show(); });
+        }
+        Button choose = action("Choose the games folder", left == null, v -> host.pickLibrary());
         Uri last = lastFolder(host);
         if (last != null) action("Look through " + folderName(last) + " again", false, v -> scan(last));
         foot("Back", false, v -> host.games());
-        focus(choose);
+        focus(carryOn != null ? carryOn : choose);
     }
 
     private void showScanning() {
@@ -390,10 +434,13 @@ final class BatchSetup {
         progress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(look.cursor));
         content.addView(progress, new LinearLayout.LayoutParams(-1, dp(6)));
         status = text(host.workStatus(), 16, Glass.MEDIUM, look.ink);
-        status.setPadding(0, dp(14), 0, dp(14));
+        status.setPadding(0, dp(14), 0, dp(6));
         content.addView(status);
+        clock = say("");
+        clock.setPadding(0, 0, 0, dp(12));
+        tick.run();
         say("Keep 3comp open and the device charging. The screen stays on. Stop ends the game being set up and leaves the rest; the "
-                + "games already finished stay set up.");
+                + "games already finished stay set up, and the rest can be carried on with later.");
         focus(foot("Stop", false, v -> { host.stopWork(); status.setText("Stopping…"); }));
     }
 
@@ -453,7 +500,9 @@ final class BatchSetup {
                 st.problem = why;
                 if (result != null) {
                     st.items = new ArrayList<>();
-                    for (LibraryScan.Game game : result.games) st.items.add(new Item(game, installed.contains(game.entry.id)));
+                    // a game whose setup was cut short is listed as not set up, so it is ticked again
+                    for (LibraryScan.Game game : result.games)
+                        st.items.add(new Item(game, installed.contains(game.entry.id) && !EmblemGames.setupUnfinished(app, game.entry.id)));
                     st.skipped = result.skipped;
                     st.cut = result.cut;
                 }
@@ -469,6 +518,52 @@ final class BatchSetup {
         List<Item> run = new ArrayList<>();
         for (Item item : state.items) if (item.chosen) run.add(item);
         if (run.isEmpty()) return;
+        BatchQueue.save(host, queue(state, run));
+        host.setUpAll(state, run);
+    }
+
+    private static BatchQueue.File kept(LibraryScan.File f) {
+        return f == null ? null : new BatchQueue.File(f.uri.toString(), f.name, f.folder, f.size);
+    }
+
+    private static LibraryScan.File found(BatchQueue.File f) {
+        return f == null ? null : new LibraryScan.File(Uri.parse(f.uri), f.name, f.folder, f.size);
+    }
+
+    /** The run about to start, as BatchQueue keeps it. */
+    private static BatchQueue.Saved queue(State state, List<Item> run) {
+        BatchQueue.Saved s = new BatchQueue.Saved();
+        s.folder = state.folder == null ? "" : state.folder.toString();
+        s.updates = state.updates; s.dlc = state.dlc; s.toCard = state.toCard; s.shaders = state.shaders;
+        for (Item item : run) {
+            LibraryScan.Game g = item.game;
+            s.games.add(new BatchQueue.Game(g.entry.id, g.entry.code, g.entry.name, kept(g.rom), kept(g.update), kept(g.dlc)));
+        }
+        return s;
+    }
+
+    /** Carries on with the games a run left, with the choices it was started with; the folder isn't read again. */
+    private void resume(BatchQueue.Saved left) {
+        if (host.busy() || state.scanning) return;
+        Uri folder = left.folder.isEmpty() ? null : Uri.parse(left.folder);
+        boolean held = false;
+        if (folder != null) for (android.content.UriPermission p : host.getContentResolver().getPersistedUriPermissions())
+            if (p.isReadPermission() && p.getUri().equals(folder)) held = true;
+        if (!held) {
+            // the files can't be read without the folder's permission: reading the folder again lists what is left
+            state.problem = "3comp no longer has access to that folder. Choose it again: the games not set up yet are ticked.";
+            BatchQueue.clear(host);
+            show();
+            return;
+        }
+        List<Item> run = new ArrayList<>();
+        for (BatchQueue.Game g : left.games) {
+            LibraryScan.Game game = new LibraryScan.Game(EmblemGames.identified(g.id, g.code, g.name), found(g.rom));
+            game.update = found(g.update); game.dlc = found(g.dlc);
+            run.add(new Item(game, false));
+        }
+        state.folder = folder; state.problem = null; state.outcome = null;
+        state.updates = left.updates; state.dlc = left.dlc; state.toCard = left.toCard; state.shaders = left.shaders;
         host.setUpAll(state, run);
     }
 
@@ -494,13 +589,20 @@ final class BatchSetup {
         List<String> outcome = new ArrayList<>();
         int done = 0, failed = 0;
         boolean stopped = false;
+        state.runStarted = android.os.SystemClock.elapsedRealtime();
         for (int i = 0; i < items.size(); i++) {
             LibraryScan.Game g = items.get(i).game;
             String name = g.entry.name;
             if (stopped || ui.cancelled()) { stopped = true; outcome.add("–  " + name + ": not started."); continue; }
             String prefix = "Game " + (i + 1) + " of " + items.size() + "  ·  " + name + "\n";
+            state.gameStarted = state.saidAt = android.os.SystemClock.elapsedRealtime();
+            String[] last = {null};
             ExaltSetup.Ui each = new ExaltSetup.Ui() {
-                @Override public void say(String text) { ui.say(prefix + text); }
+                @Override public void say(String text) {
+                    // the clock counts from the last time the words changed
+                    if (!text.equals(last[0])) { last[0] = text; state.saidAt = android.os.SystemClock.elapsedRealtime(); }
+                    ui.say(prefix + text);
+                }
                 @Override public boolean cancelled() { return ui.cancelled(); }
             };
             ExaltSetup.Request r = new ExaltSetup.Request();
@@ -525,14 +627,18 @@ final class BatchSetup {
                 }
                 outcome.add(line.toString());
                 done++;
+                BatchQueue.done(app, g.entry.id);
             } catch (Exception e) {
                 android.util.Log.w("EmblemDS", "Batch setup of " + g.rom.path(), e);
+                // stopped: it stays among the games left, to carry on with; failed: it would only fail again
                 if (ui.cancelled()) { stopped = true; outcome.add("–  " + name + ": stopped."); }
-                else { failed++; outcome.add("✗  " + name + ": " + reason(e)); }
+                else { failed++; outcome.add("✗  " + name + ": " + reason(e)); BatchQueue.done(app, g.entry.id); }
             }
         }
         String title = done + " of " + items.size() + (items.size() == 1 ? " game" : " games") + " set up"
                 + (stopped ? " (stopped)" : failed > 0 ? ", " + failed + " failed" : "");
+        state.runStarted = state.gameStarted = state.saidAt = 0;
+        if (stopped) outcome.add("The games not done are kept: \"Carry on\" on the folder page sets them up later.");
         state.outcomeTitle = title;
         state.outcome = outcome;
         return title + ".";

@@ -7,7 +7,8 @@ import java.util.List;
 /**
  * Host-side checks of the fork's features, the parts that need no device: which files a folder scan reads and whose
  * update or DLC a title is (LibraryScan), reading GameBanana's answers and fitting its games' names to 3DS games'
- * (ModSearch), and the settings changed for all games (GlobalSettings). Run with the platform android.jar (or
+ * (ModSearch), the settings changed for all games (GlobalSettings), the games a folder's setup has left
+ * (BatchQueue), and which files deleting a game takes (GameRemoval). Run with the platform android.jar (or
  * Robolectric's android-all, which has org.json's code) on the classpath.
  */
 public final class ForkFeaturesCheck {
@@ -20,6 +21,9 @@ public final class ForkFeaturesCheck {
         names();
         answers();
         settings();
+        queue();
+        clock();
+        removal();
         System.out.println("ForkFeatures: " + checks + " checks passed");
     }
 
@@ -137,5 +141,68 @@ public final class ForkFeaturesCheck {
         require(fe.flag("interpolate") && !fe.flag("frame_generation"), "interpolation and frame generation are not on together");
         toggle("resolution").set(fe, awakening, 3);
         require(fe.resolution == 4, "4x");
+    }
+
+    static void queue() {
+        BatchQueue.Saved s = new BatchQueue.Saved();
+        s.folder = "content://com.android.externalstorage.documents/tree/1234-5678%3AROMs%2Fn3ds";
+        s.updates = true; s.toCard = true; s.shaders = true;
+        s.games.add(new BatchQueue.Game("00040000000A0500", "CTR-P-AFEE", "Fire Emblem Awakening",
+                new BatchQueue.File("content://x/document/a.3ds", "a.3ds", "", 1234567890123L),
+                new BatchQueue.File("content://x/document/u.cia", "u\tpdate.cia", "updates", -1), null));
+        s.games.add(new BatchQueue.Game("0004000000030800", "CTR-P-AMKE", "Mario Kart 7", new BatchQueue.File("content://x/document/b.cia", "b.cia", "sub/dir", 5), null,
+                new BatchQueue.File("content://x/document/d.cia", "d.cia", "sub", 9)));
+        String text = BatchQueue.encode(s);
+        BatchQueue.Saved back = BatchQueue.decode(text);
+        require(back != null && back.games.size() == 2, "the games left are read back");
+        require(back.folder.equals(s.folder) && back.updates && !back.dlc && back.toCard && back.shaders, "with the run's choices");
+        BatchQueue.Game a = back.games.get(0), b = back.games.get(1);
+        require(a.id.equals("00040000000A0500") && a.code.equals("CTR-P-AFEE") && a.name.equals("Fire Emblem Awakening"), "a game's identity");
+        require(a.rom.uri.equals("content://x/document/a.3ds") && a.rom.size == 1234567890123L && a.rom.folder.isEmpty(), "its file");
+        require(a.update != null && a.update.name.equals("u pdate.cia") && a.update.size == -1 && a.dlc == null, "its update, a tab in a name made a space, and no DLC");
+        require(b.update == null && b.dlc != null && b.dlc.folder.equals("sub") && b.rom.folder.equals("sub/dir"), "the second game's files");
+        require(BatchQueue.encode(back).equals(text), "written the same again");
+        String one = BatchQueue.without(text, "00040000000A0500");
+        require(one != null && BatchQueue.decode(one).games.size() == 1 && BatchQueue.decode(one).games.get(0).id.equals("0004000000030800"), "a finished game is taken out");
+        require(BatchQueue.decode(one).toCard, "the choices stay");
+        require(BatchQueue.without(one, "0004000000030800") == null, "the last one out leaves nothing");
+        require(BatchQueue.without(text, "0004000000055D00").equals(text), "a game not in it changes nothing");
+        require(BatchQueue.decode(null) == null && BatchQueue.decode("") == null && BatchQueue.decode("junk") == null && BatchQueue.decode("q0\ta\t1\t1\t1\t1\n") == null, "nothing kept, or unreadable: no run left");
+        require(BatchQueue.decode(text + "not a game line\n").games.size() == 2, "a damaged line is left out");
+        require(BatchQueue.names(back, 4).equals("Fire Emblem Awakening, Mario Kart 7") && BatchQueue.names(back, 1).equals("Fire Emblem Awakening and 1 more"), "the names shown");
+    }
+
+    static void clock() {
+        require(BatchSetup.clockWords(1000, 0, 0, 0).isEmpty(), "no run, no clock");
+        require(BatchSetup.clockWords(95_000, 5_000, 0, 0).equals("Working for 1 min 30 s"), "the run's time");
+        String early = BatchSetup.clockWords(4_000_000, 1000, 3_970_000, 3_990_000);
+        require(early.equals("Working for 1 h 6 min  ·  this game for 30 s"), "a step that just changed isn't counted: " + early);
+        String slow = BatchSetup.clockWords(4_000_000, 1000, 2_000_000, 2_800_000);
+        require(slow.startsWith("Working for 1 h 6 min  ·  this game for 33 min 20 s  ·  this step for 20 min 0 s") && slow.contains("Still working"), "a slow step says it is still working: " + slow);
+    }
+
+    static void removal() throws Exception {
+        java.io.File files = java.nio.file.Files.createTempDirectory("removal").toFile(), imports = new java.io.File(files, "imports");
+        String id = "00040000000A0500", other = "0004000000030800";
+        String v1 = "11111111-1111-1111-1111-111111111111", v2 = "22222222-2222-2222-2222-222222222222", v3 = "33333333-3333-3333-3333-333333333333";
+        for (String v : new String[] {v1, v2, v3}) new java.io.File(imports, v + "/game").mkdirs();
+        java.nio.file.Files.write(new java.io.File(imports, id + ".active").toPath(), v1.getBytes());
+        java.nio.file.Files.write(new java.io.File(imports, other + ".active").toPath(), v3.getBytes());
+        List<java.io.File> versions = GameRemoval.versions(imports, id);
+        require(versions.size() == 1 && versions.get(0).getName().equals(v1), "a game's version is the one its pointer names");
+        // a setup cut short: the old version and the new one both belong to the game
+        java.nio.file.Files.write(new java.io.File(imports, id + ".setup").toPath(), (v1 + "\n" + v2 + "\n").getBytes());
+        versions = GameRemoval.versions(imports, id);
+        require(versions.size() == 2 && versions.contains(new java.io.File(imports, v2)), "with the one a setup was making");
+        require(!versions.contains(new java.io.File(imports, v3)), "never another game's");
+        java.nio.file.Files.write(new java.io.File(imports, id + ".active").toPath(), "../savedata".getBytes());
+        java.nio.file.Files.write(new java.io.File(imports, id + ".setup").toPath(), ("\n" + "44444444-4444-4444-4444-444444444444" + "\n").getBytes());
+        require(GameRemoval.versions(imports, id).isEmpty(), "a pointer that names no version folder, or a folder that isn't there, names nothing");
+        for (java.io.File extra : GameRemoval.extras(files, id)) {
+            String path = extra.getPath().substring(files.getPath().length());
+            require(path.contains(id) && !path.contains("savedata") && !path.contains(other), "what goes with a game is the game's own, not its saves: " + path);
+        }
+        require(GameRemoval.extras(files, id).size() == 8, "its mods, build files, shader cache, logo and backdrop");
+        GameImport.remove(files);
     }
 }

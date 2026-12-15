@@ -200,4 +200,11 @@ final class GlobalSettings {
     /** Whether 3comp may ask GameBanana which mods and HD texture packs a game has (ModSearch). On unless switched off. */
     static boolean onlineLookup(Context c) { return prefs(c).getBoolean("online_mod_lookup", true); }
     static void setOnlineLookup(Context c, boolean on) { prefs(c).edit().putBoolean("online_mod_lookup", on).apply(); }
+
+    /**
+     * Where a new game's files go unless its setup is told otherwise: the microSD card (when one is in) or internal
+     * storage. The setup of one game and of a folder of games both start from it.
+     */
+    static boolean newGamesToCard(Context c) { return prefs(c).getBoolean("new_games_to_card", false) && GameStorage.card(c) != null; }
+    static void setNewGamesToCard(Context c, boolean card) { prefs(c).edit().putBoolean("new_games_to_card", card).apply(); }
 }

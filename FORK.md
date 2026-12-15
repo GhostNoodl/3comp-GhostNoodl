@@ -20,6 +20,28 @@ one goes on; **Stop** ends the one in progress and leaves the rest.
 - The folder is remembered, so **Look through … again** finds games you add later.
 - Code: `LibraryScan.java` (finding and matching), `BatchSetup.java` (the page and the run), wired into `ExaltHome.java`.
 
+### Carrying on, and seeing that it works
+
+A run's games that aren't done yet are kept. If you stop a run, or the app is closed in the middle of one, the folder
+page (and the game list's settings) offers **Carry on with the games left**: it sets up the rest with the choices the
+run was started with, without reading the folder again. The game it was in the middle of starts over. While a run
+works, a clock under the status line shows how long the run, the game and the current step have taken, so a slow build
+(20 minutes on one step is normal for a large game) doesn't look stuck.
+
+### Where games go, moving and deleting them
+
+In the game list's settings, under **Games**:
+
+- **New games go on**: internal storage or the microSD card. Both setups start from it and can still be told otherwise.
+- **Move all games to the microSD card** / **to Internal Storage**: one after another, with a Stop. A game that
+  doesn't fit is left where it is and listed. On the card, games are in 3comp's own folder
+  (`Android/data/io.github.exaltds/files/games`): Android lets an app run games only from there. Code and saves
+  always stay on internal storage.
+
+On a game's options (X): **Move to microSD card** (3comp's own) and **Delete game**. Deleting takes the game's file,
+code, DLC, update, textures, HD movies, mods, kept build files and shader cache; your own game files are never
+touched. Its saves and settings stay unless you choose **Delete the game and its saves**, which asks again.
+
 ### Mods and HD texture packs found online
 
 A game's **Mods / Textures** (Y) > **Find mods and HD textures on GameBanana**.

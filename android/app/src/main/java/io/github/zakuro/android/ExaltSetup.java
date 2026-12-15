@@ -160,6 +160,8 @@ final class ExaltSetup {
      */
     static final class Workspace {
         private static boolean running; // guarded by Workspace.class
+        /** Fork: whether a setup, rebuild or update is under way (GameRemoval waits for it). */
+        static boolean busy() { synchronized (Workspace.class) { return running; } }
         /** the job's folder in the app's files */
         final File dir;
         private File cardDir;

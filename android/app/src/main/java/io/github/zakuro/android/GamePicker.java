@@ -166,6 +166,16 @@ public final class GamePicker extends Activity implements DisplayManager.Display
     /** The move's warning is shown (askMove measured), and whether it said the game is running (runMove rechecks). */
     private boolean moveReady, moveWarnedRunning;
     private boolean moving;
+    /**
+     * Fork: deleting the chosen game (GameRemoval): 0 not asked, 1 asked (keep the saves or not), 2 asked again for the
+     * saves; what the question says once measured; and whether the job that locks the page (moving) can't be stopped.
+     */
+    private int deleteStep;
+    private boolean unstoppable;
+    /** Fork: moving every game (settings page): asked (to the card or back), ready once measured, and its Stop. */
+    private Boolean confirmMoveAll;
+    private boolean moveAllReady;
+    private volatile boolean stopMoveAll;
     /** Play the chosen game once the picker shows (its home-screen icon was tapped while another game ran). */
     private String playWhenShown;
     /** The right stick's push on the top view's pane (-1 up .. 1 down; 0 at rest), repeated while held. */
@@ -1073,6 +1083,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         windowValues.clear();
         bPressedHere = false;
         confirmMove = null; note = null;
+        deleteStep = 0; confirmMoveAll = null;
         rows.clear(); rowActions.clear();
         volumeBar = null;
         if (flashCursor == windowCursor) flashCursor = null;
@@ -1115,7 +1126,24 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         String id = installedId(game);
         if (moving) {
             noteText.setText(note);
-            action(context, "Stop", () -> { GameStorage.stop = true; noteText.setText("Stopping…"); });
+            if (!unstoppable) action(context, "Stop", () -> { GameStorage.stop = true; noteText.setText("Stopping…"); });
+            return;
+        }
+        if (deleteStep != 0 && id != null) {
+            noteText.setText(note);
+            if (deleteStep == 1) {
+                action(context, "Cancel", () -> { deleteStep = 0; note = null; refill(); });
+                action(context, "Delete the game, keep its saves", () -> runDelete(id, false));
+                action(context, "Delete the game and its saves", () -> {
+                    deleteStep = 2;
+                    note = "Delete " + name(id) + "'s saves too? In-game saves, save states and its settings go for good and can't be brought back. "
+                            + "To keep a copy first, cancel and use Saves, setup and settings > Export saves.";
+                    refill();
+                });
+            } else {
+                action(context, "Cancel", () -> { deleteStep = 0; note = null; refill(); });
+                action(context, "Yes, delete the game and its saves", () -> runDelete(id, true));
+            }
             return;
         }
         if (confirmMove != null) {
@@ -1138,11 +1166,168 @@ public final class GamePicker extends Activity implements DisplayManager.Display
             if (place == GameStorage.Place.INTERNAL && card) action(context, "Move to microSD card", () -> askMove(id, true));
             if (place == GameStorage.Place.CARD) action(context, "Move to Internal Storage", () -> askMove(id, false));
             action(context, "Add icon to launcher", () -> showNote(HomeShortcut.add(this, id)));
+            action(context, "Delete game", () -> askDelete(id));
         }
+    }
+
+    /** Fork: the delete's question: what goes, how much it frees, and that the saves stay unless asked. */
+    private void askDelete(String id) {
+        deleteStep = 1;
+        note = "Delete " + name(id) + "? Measuring its files…";
+        refill();
+        Context app = getApplicationContext();
+        new Thread(() -> {
+            long size = GameRemoval.size(app, id);
+            boolean running = id.equals(runningGame(app));
+            handler.post(() -> {
+                if (isDestroyed() || isFinishing() || deleteStep != 1 || !id.equals(installedId(game))) return;
+                note = String.format(java.util.Locale.ROOT, "Delete %s? Its game file, code, DLC, update, textures, HD movies, mods and shader cache go, "
+                        + "which frees %.1f GB. Your own game files (the ones it was set up from) aren't touched.", name(id), size / 1e9)
+                        + (running ? "\n\n" + name(id) + " is open: exit it to the game list first." : "");
+                if (noteText != null) noteText.setText(note);
+            });
+        }, "emblem-measure").start();
+    }
+
+    private void runDelete(String id, boolean saves) {
+        moving = true; unstoppable = true; deleteStep = 0;
+        note = "Deleting " + name(id) + "…";
+        refill();
+        Context app = getApplicationContext();
+        new Thread(() -> {
+            String done;
+            boolean gone = false;
+            try {
+                if (id.equals(runningGame(app))) throw new java.io.IOException(GameRemoval.RUNNING);
+                done = GameRemoval.delete(app, id, saves);
+                gone = true;
+            } catch (Exception e) {
+                done = e.getMessage() == null ? e.toString() : e.getMessage();
+                Log.w(TAG, "Deleting " + id, e);
+            }
+            String result = done;
+            boolean deleted = gone;
+            handler.post(() -> {
+                moving = false; unstoppable = false;
+                if (isDestroyed()) return;
+                if (!deleted) { note = result; refill(); return; }
+                closeWindow();
+                android.widget.Toast.makeText(this, result, android.widget.Toast.LENGTH_LONG).show();
+                if (EmblemGames.installed(this).isEmpty()) { addGame(); return; }
+                // the tile is gone: the first game still set up is the chosen one
+                loadGames();
+                inside = null;
+                for (int i = 0; i < ids.size(); i++) if (ids.get(i) != null) { game = i; break; }
+                refreshGrid();
+            });
+        }, "emblem-delete").start();
+    }
+
+    /** Fork: the games that would move (those on the other storage; a card that is out leaves its games out). */
+    private static List<String> toMove(Context c, boolean toCard) {
+        List<String> out = new ArrayList<>();
+        for (String id : EmblemGames.installed(c))
+            if (GameStorage.place(c, id) == (toCard ? GameStorage.Place.INTERNAL : GameStorage.Place.CARD)) out.add(id);
+        return out;
+    }
+
+    /** Fork: the question before every game moves: how many, how much, and whether it fits. */
+    private void askMoveAll(boolean toCard) {
+        confirmMoveAll = toCard;
+        moveAllReady = false;
+        note = "Measuring the games' files…";
+        refill();
+        Context app = getApplicationContext();
+        new Thread(() -> {
+            String text;
+            boolean ready = false;
+            try {
+                List<String> games = toMove(app, toCard);
+                long size = 0, largest = 0;
+                for (String id : games) {
+                    long each;
+                    try { each = GameStorage.size(app, id); } catch (java.io.IOException unreadable) { continue; }
+                    size += each; largest = Math.max(largest, each);
+                }
+                long free = toCard ? GameStorage.cardFree(app) : GameStorage.internalFree(app);
+                String where = toCard ? "the microSD card" : "internal storage";
+                text = String.format(java.util.Locale.ROOT, "Moves %d %s (%.1f GB: game files, DLC, textures, HD movies and mods) to %s, which has %.1f GB free. "
+                        + "Code and saves stay on internal storage. The games move one after another; keep 3comp open.",
+                        games.size(), games.size() == 1 ? "game" : "games", size / 1e9, where, free / 1e9);
+                if (size + GameImport.margin(largest) > free) text += "\n\nThey don't all fit: the ones that fit are moved, in the game list's order, and the rest are left where they are.";
+                if (runningGame(app) != null) text += "\n\nA game is open: exit it to the game list first.";
+                else ready = !games.isEmpty();
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Measuring the games' files", e);
+                text = e.getMessage() == null ? e.toString() : e.getMessage();
+            }
+            String measured = text;
+            boolean can = ready;
+            handler.post(() -> {
+                if (isDestroyed() || isFinishing() || confirmMoveAll == null) return;
+                moveAllReady = can;
+                note = measured;
+                if (noteText != null) noteText.setText(measured);
+            });
+        }, "emblem-measure").start();
+    }
+
+    private void runMoveAll(boolean toCard) {
+        moving = true; confirmMoveAll = null; stopMoveAll = false;
+        note = "Starting…";
+        refill();
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        Context app = getApplicationContext();
+        new Thread(() -> {
+            List<String> games = toMove(app, toCard), failed = new ArrayList<>();
+            int moved = 0;
+            String problem = null;
+            if (runningGame(app) != null) { problem = "A game is open: exit it to the game list, then try again."; games.clear(); }
+            for (int i = 0; i < games.size() && !stopMoveAll; i++) {
+                String id = games.get(i), head = "Game " + (i + 1) + " of " + games.size() + "  ·  " + name(id) + "\n";
+                handler.post(() -> { note = head + "Starting…"; if (noteText != null && moving) noteText.setText(note); });
+                try {
+                    GameStorage.move(app, id, toCard, (copied, total) -> handler.post(() -> {
+                        note = head + String.format(java.util.Locale.ROOT, "Copying… %.1f of %.1f GB", copied / 1e9, total / 1e9);
+                        if (noteText != null && moving) noteText.setText(note);
+                    }));
+                    moved++;
+                } catch (Exception e) {
+                    Log.w(TAG, "Moving " + id + (toCard ? " to the card" : " to internal storage"), e);
+                    if (stopMoveAll || e instanceof java.io.InterruptedIOException || e.getCause() instanceof java.io.InterruptedIOException) break;
+                    failed.add(name(id) + ": " + (e.getMessage() == null ? e.toString() : e.getMessage()));
+                }
+            }
+            String done = problem != null ? problem : moved + " of " + games.size() + (games.size() == 1 ? " game" : " games") + " moved to "
+                    + (toCard ? "the microSD card" : "internal storage") + (stopMoveAll ? " (stopped; the rest are where they were)." : ".");
+            if (!failed.isEmpty()) done += "\nNot moved:\n" + String.join("\n", failed);
+            String result = done;
+            handler.post(() -> {
+                moving = false;
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                if (isDestroyed()) return;
+                note = result;
+                refill();
+                showGame();
+            });
+        }, "emblem-move").start();
     }
 
     /** The EmblemDS settings page (the gear): what belongs to the app, not to a game. */
     private void fillSettings(Context context) {
+        // fork: every game moving, or the question before it, has the page to itself
+        if (moving) {
+            noteText.setText(note);
+            action(context, "Stop", () -> { stopMoveAll = true; GameStorage.stop = true; noteText.setText("Stopping…"); });
+            return;
+        }
+        if (confirmMoveAll != null) {
+            boolean toCard = confirmMoveAll;
+            noteText.setText(note);
+            action(context, "Cancel", () -> { confirmMoveAll = null; note = null; refill(); });
+            action(context, toCard ? "Move all to the microSD card" : "Move all to Internal Storage", () -> { if (moveAllReady) runMoveAll(toCard); });
+            return;
+        }
         heading(context, "Picker", "picker/icon_grid.png");
         Glass.Theme theme = Glass.theme(this);
         setting(context, "Look", theme == Glass.Theme.SYSTEM ? "follow the system" : theme == Glass.Theme.DARK ? "dark" : "light", this::stepTheme);
@@ -1178,7 +1363,8 @@ public final class GamePicker extends Activity implements DisplayManager.Display
      */
     private void fillFork(Context context) {
         heading(context, "Games", "picker/icon_storage.png");
-        action(context, "Set up a folder of games", () -> {
+        BatchQueue.Saved left = BatchQueue.load(this);
+        action(context, left == null ? "Set up a folder of games" : "Carry on setting up games (" + left.games.size() + " left)", () -> {
             if (menus.busy()) { showNote("Wait for the import or restore to finish."); return; }
             startActivity(new Intent(this, ExaltHome.class).putExtra(ExaltHome.EXTRA_BATCH, true));
             finish();
@@ -1187,6 +1373,16 @@ public final class GamePicker extends Activity implements DisplayManager.Display
             GlobalSettings.setOnlineLookup(this, !GlobalSettings.onlineLookup(this));
             fillWindow();
         });
+
+        boolean card = GameStorage.card(this) != null;
+        setting(context, "New games go on", !card ? "Internal storage (no microSD card)" : GlobalSettings.newGamesToCard(this) ? "microSD card" : "Internal storage", () -> {
+            if (!card) { showNote(GameStorage.NO_CARD); return; }
+            GlobalSettings.setNewGamesToCard(this, !GlobalSettings.newGamesToCard(this));
+            fillWindow();
+        });
+        int onInternal = toMove(this, true).size(), onCard = toMove(this, false).size();
+        if (card && onInternal > 0) action(context, "Move all games to the microSD card (" + onInternal + ")", () -> askMoveAll(true));
+        if (onCard > 0) action(context, "Move all games to Internal Storage (" + onCard + ")", () -> askMoveAll(false));
 
         heading(context, "All games", "picker/icon_options.png");
         GlobalSettings.Snapshot all = new GlobalSettings.Snapshot(this);
@@ -1582,6 +1778,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         if (inputLocked() || moving) return;
         sound(MenuSounds.Sound.BACK);
         if (confirmMove != null) { confirmMove = null; note = null; refill(); }
+        else if (deleteStep != 0 || confirmMoveAll != null) { deleteStep = 0; confirmMoveAll = null; note = null; refill(); }
         else if (window != PickerWindow.NONE) {
             if (!menus.back()) closeWindow();
         } else if (!menus.busy() && (grid == null || !grid.back())) finish();
