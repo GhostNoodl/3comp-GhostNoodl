@@ -451,12 +451,12 @@ final class SetupWizard {
     }
 
     private void fillExtras() {
-        say("Optional: HD texture packs and mods, as ZIP or 7z files or as folders. 3comp tells which is which.");
+        say("Optional: HD texture packs and mods, as ZIP, 7z or RAR files or as folders. 3comp tells which is which.");
         notice("Mods added here are built into the game's code: taking one out later means rebuilding the code. HD textures can "
                 + "be switched off and on at any time.", WARN);
         for (ExaltSetup.Extra e : new ArrayList<>(request.extras))
             action("Remove  ·  " + ExaltSetup.extraName(host, e), v -> { request.extras.remove(e); show(); });
-        action("Add ZIP or 7z files", v -> host.pickZips(PICK_ZIPS));
+        action("Add ZIP, 7z or RAR files", v -> host.pickZips(PICK_ZIPS));
         action("Add a folder", v -> host.pickFolder(PICK_FOLDER));
         if (request.extras.size() > 1) say("They are added from the top down: where two texture packs draw the same texture, the lower one wins.");
         if (game.awakeningMods) {

@@ -9,7 +9,7 @@ import java.io.OutputStream;
 import java.nio.file.Files;
 import java.util.UUID;
 
-/** Opens a 7z archive into a folder of its own (the native side does it: crates/zakuro-android/src/archive.rs). */
+/** Opens a 7z archive, or (fork) a RAR, into a folder of its own (the native side does it: crates/zakuro-android/src/archive.rs). */
 final class SevenZip {
     static { System.loadLibrary("zakuro_android"); }
 
@@ -21,7 +21,7 @@ final class SevenZip {
 
     private SevenZip() { }
 
-    /** Unpacks the chosen 7z into a new folder in the cache, which the caller removes. Blocking. */
+    /** Unpacks the chosen 7z or RAR (the native side tells them apart by how they begin) into a new folder in the cache, which the caller removes. Blocking. */
     static File extract(Context c, Uri uri, GameImport.Progress progress) throws IOException {
         File work = new File(c.getCacheDir(), "mod-import/" + UUID.randomUUID());
         File archive = new File(work, "archive.7z"), folder = new File(work, "files");

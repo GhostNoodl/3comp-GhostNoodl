@@ -531,7 +531,7 @@ final class Exalt {
             if (zip) {
                 String name = GameImport.documentName(c.getContentResolver(), uri);
                 String lowerName = name.toLowerCase(Locale.ROOT);
-                for (String extension : new String[]{".zip", ".7z"}) if (lowerName.endsWith(extension)) name = name.substring(0, name.length() - extension.length());
+                for (String extension : new String[]{".zip", ".7z", ".rar"}) if (lowerName.endsWith(extension)) name = name.substring(0, name.length() - extension.length());
                 archiveName = name;
                 String archiveRoot;
                 if (isSevenZip(c, uri)) {
@@ -601,7 +601,9 @@ final class Exalt {
             byte[] head = new byte[6];
             int got = 0;
             while (got < head.length) { int n = in.read(head, got, head.length - got); if (n < 0) break; got += n; }
-            return got == 6 && Arrays.equals(head, new byte[]{'7', 'z', (byte) 0xBC, (byte) 0xAF, 0x27, 0x1C});
+            // fork: a RAR ("Rar!", 0x1A, 0x07: RAR 4 and RAR 5 both) is unpacked by the same native code
+            return got == 6 && (Arrays.equals(head, new byte[]{'7', 'z', (byte) 0xBC, (byte) 0xAF, 0x27, 0x1C})
+                    || Arrays.equals(head, new byte[]{'R', 'a', 'r', '!', 0x1A, 0x07}));
         }
     }
 

@@ -85,13 +85,13 @@ final class ModSearch {
         Download(String file, String url, String md5, String description, long size, boolean clean) {
             this.file = file; this.url = url; this.md5 = md5; this.description = description; this.size = size; this.clean = clean;
         }
-        /** An archive the import reads (Exalt.pick): ZIP or 7z. */
+        /** An archive the import reads (Exalt.pick): ZIP, 7z or RAR. */
         boolean supported() {
             String lower = file.toLowerCase(Locale.ROOT);
-            return lower.endsWith(".zip") || lower.endsWith(".7z");
+            return lower.endsWith(".zip") || lower.endsWith(".7z") || lower.endsWith(".rar");
         }
         String line() {
-            return file + String.format(Locale.ROOT, "  ·  %.1f MB", size / 1048576.0) + (supported() ? "" : "  ·  not a ZIP or 7z");
+            return file + String.format(Locale.ROOT, "  ·  %.1f MB", size / 1048576.0) + (supported() ? "" : "  ·  not a ZIP, 7z or RAR");
         }
     }
 
@@ -540,7 +540,7 @@ final class ModSearch {
      * import; clear deletes it.
      */
     static File download(Context c, Download file, Progress progress) throws IOException {
-        if (!file.supported()) throw new IOException("Only ZIP and 7z archives can be imported.");
+        if (!file.supported()) throw new IOException("Only ZIP, 7z and RAR archives can be imported.");
         if (file.size > MAX_DOWNLOAD) throw new IOException("This file is too large to download here.");
         File folder = folder(c), target = new File(folder, file.file), record = new File(folder, file.file + ".parts");
         boolean keep = false, ok = false;

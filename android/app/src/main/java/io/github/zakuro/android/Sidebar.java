@@ -660,7 +660,7 @@ final class Sidebar {
             stopMoviesRow.setVisibility(movieImport ? View.VISIBLE : View.GONE);
             mods.addView(stopMoviesRow);
         }
-        TextView note = text("Choose ZIPs or 7z archives as downloaded (several at once is fine) or an extracted folder. A mod holds a romfs folder" + (EmblemGames.isPokemon(id) ? "" : " (like the feet mod)") + ", code patches (ips) or modpacks; a texture pack holds PNG pictures and is added to the installed pack." + (movies ? " HD movies: choose your own video of the game's anime movies (a disc rip or a recording); 3comp finds each movie in it and plays it in place of the game's. That takes a while." : "") + " Mod changes take effect when the game next starts.", 12, look.muted);
+        TextView note = text("Choose ZIP, 7z or RAR archives as downloaded (several at once is fine) or an extracted folder. A mod holds a romfs folder" + (EmblemGames.isPokemon(id) ? "" : " (like the feet mod)") + ", code patches (ips) or modpacks; a texture pack holds PNG pictures and is added to the installed pack." + (movies ? " HD movies: choose your own video of the game's anime movies (a disc rip or a recording); 3comp finds each movie in it and plays it in place of the game's. That takes a while." : "") + " Mod changes take effect when the game next starts.", 12, look.muted);
         note.setPadding(px(20), px(8), px(20), px(12));
         mods.addView(note);
     }

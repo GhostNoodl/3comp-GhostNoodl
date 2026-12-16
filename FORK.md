@@ -57,6 +57,11 @@ has packs for it.
 - Gear > **Look for mods and HD textures online** switches all of it off.
 - Code: `ModSearch.java`, and the online list in `GameMenus.java`.
 
+RAR archives: a mod packed as a .rar (RAR 4 or RAR 5) is unpacked like a 7z, whether downloaded here or picked from
+the device. The reader is the `rar-reader` crate (safe Rust, a port of libarchive's readers). What it can't open is
+said plainly: archives with a password, in several parts, solid RAR 4 archives, and RAR 7's newer compression. Unpack
+those on a computer and import the folder.
+
 Downloads: GameBanana's file servers give one connection about 1 MB/s at best, and at times one slows to a crawl or
 stops. So a file is fetched in 4 MB parts over four connections; a part whose connection fails or crawls is asked for
 again from where it got to; the line shows the speed and when it is reconnecting; and the screen stays on. What was

@@ -57,7 +57,7 @@ final class ModImport {
             } catch (ZipSource.NotZip e) {
                 // picked along with the ZIPs (a pack's README or a loose picture beside them): not an import of its own
                 String name = GameImport.documentName(context.getContentResolver(), uris.get(at));
-                messages.add("Skipped " + (name.isEmpty() ? "a file" : name) + ": not a ZIP or 7z archive.");
+                messages.add("Skipped " + (name.isEmpty() ? "a file" : name) + ": not a ZIP, 7z or RAR archive.");
                 after(at);
             } catch (Exception e) {
                 messages.add("Import failed" + part + ": " + e.getMessage());

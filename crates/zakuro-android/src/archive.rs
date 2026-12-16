@@ -1,4 +1,4 @@
-//! Opening a mod's 7z archive into a folder of its own, for ExaltDS's mod import (SevenZip.java).
+//! Opening a mod's 7z or RAR archive into a folder of its own, for ExaltDS's mod import (SevenZip.java).
 //! The archive is untrusted: names are checked so nothing lands outside the folder, links are
 //! refused, and the total size and the number of files are bounded as they are written (the sizes
 //! an archive declares are not believed).
@@ -107,6 +107,87 @@ pub fn extract(archive: &Path, folder: &Path, max_bytes: u64, max_files: usize) 
         .map_err(|e| e.to_string())
 }
 
+/// "Rar!", 0x1A, 0x07: how a RAR archive of either format (RAR 4, RAR 5) begins.
+const RAR_SIGNATURE: &[u8] = b"Rar!\x1a\x07";
+
+fn is_rar(archive: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 6];
+    std::fs::File::open(archive).and_then(|mut file| file.read_exact(&mut head)).is_ok() && head == RAR_SIGNATURE
+}
+
+/// what a RAR archive that can't be read means for the player.
+fn rar_problem(error: rar_reader::Error) -> String {
+    use rar_reader::{Error as E, LimitKind, Unsupported as U};
+    let elsewhere = "Unpack it on a computer and import its folder instead.";
+    match error {
+        E::Unsupported(U::EncryptedData | U::EncryptedHeaders) => format!("This RAR archive needs a password, which is not supported. {elsewhere}"),
+        E::Unsupported(U::Rar4Solid) => format!("This is a solid RAR 4 archive, which can't be unpacked here. {elsewhere}"),
+        E::Unsupported(U::Rar5Version(_) | U::Dictionary) => format!("This RAR archive was made with RAR 7's newer compression, which can't be unpacked here. {elsewhere}"),
+        E::Unsupported(what) => format!("This RAR archive uses something that can't be unpacked here ({what:?}). {elsewhere}"),
+        E::MissingVolume(_) | E::NotFirstVolume | E::WrongVolume { .. } => format!("This RAR archive is one part of several, which is not supported. {elsewhere}"),
+        E::Limit(LimitKind::Memory) => format!("This RAR archive needs more memory to unpack than is allowed here. {elsewhere}"),
+        E::Limit(_) => "The archive unpacks to more than is allowed.".to_owned(),
+        E::ChecksumMismatch | E::Corrupt(_) | E::Truncated => "This RAR archive is damaged. Download it again.".to_owned(),
+        other => format!("This RAR archive can't be read: {other}"),
+    }
+}
+
+/// unpacks the RAR archive into folder, bounded as extract bounds a 7z. Links are refused like a 7z's.
+pub fn extract_rar(archive: &Path, folder: &Path, max_bytes: u64, max_files: usize) -> Result<(), String> {
+    let mut limits = rar_reader::Limits::default();
+    limits.max_entry_size = max_bytes;
+    limits.max_total_size = max_bytes;
+    limits.max_entries = u32::try_from(max_files).unwrap_or(u32::MAX);
+    // one file, as it was downloaded or picked: an archive in several parts is told apart, not looked for
+    let file = std::fs::File::open(archive).map_err(|e| format!("This RAR archive can't be read: {e}"))?;
+    let mut reader = rar_reader::Archive::with_limits(std::io::BufReader::new(file), limits).map_err(|e| match e {
+        rar_reader::Error::Limit(rar_reader::LimitKind::Entries) => format!("The archive has more than {max_files} files and folders."),
+        other => rar_problem(other),
+    })?;
+    let (mut entries, mut written) = (0usize, 0u64);
+    for index in 0..reader.entries().len() {
+        let entry = &reader.entries()[index];
+        let name = entry.name.clone();
+        if entry.is_link() {
+            return Err(format!("The archive has a link or special file, which is not imported: {name}"));
+        }
+        // the crate's own check first (it knows Windows' reserved names too), then where it goes below folder
+        let checked = entry.sanitized_path().map_err(|_| format!("The archive has a file name that is not allowed: {name}"))?;
+        let path = target(folder, &checked)?;
+        entries += 1 + path.parent().map_or(0, |parent| missing_folders(folder, parent));
+        if entries > max_files {
+            return Err(format!("The archive has more than {max_files} files and folders."));
+        }
+        if entry.is_dir() {
+            std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+            continue;
+        }
+        if !entry.is_file() {
+            continue;
+        }
+        if written.saturating_add(entry.size) > max_bytes {
+            return Err(format!("The archive unpacks to more than {} MB.", max_bytes >> 20));
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&path).map_err(|e| e.to_string())?);
+        written += reader.extract(index, &mut out).map_err(rar_problem)?;
+        out.flush().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// unpacks a mod's archive, a 7z or a RAR by how it begins.
+pub fn extract_any(archive: &Path, folder: &Path, max_bytes: u64, max_files: usize) -> Result<(), String> {
+    if is_rar(archive) {
+        extract_rar(archive, folder, max_bytes, max_files)
+    } else {
+        extract(archive, folder, max_bytes, max_files)
+    }
+}
+
 #[cfg(target_os = "android")]
 mod jni_bridge {
     use jni::objects::{JClass, JString};
@@ -126,7 +207,7 @@ mod jni_bridge {
     ) -> jstring {
         let text = |env: &mut JNIEnv<'a>, s: &JString<'a>| env.get_string(s).map(String::from).unwrap_or_default();
         let (archive, folder) = (PathBuf::from(text(&mut env, &archive)), PathBuf::from(text(&mut env, &folder)));
-        let result = std::panic::catch_unwind(|| super::extract(&archive, &folder, max_bytes.max(0) as u64, max_files.max(0) as usize))
+        let result = std::panic::catch_unwind(|| super::extract_any(&archive, &folder, max_bytes.max(0) as u64, max_files.max(0) as usize))
             .unwrap_or_else(|_| Err("Unpacking the archive failed unexpectedly.".to_owned()));
         match result {
             Ok(()) => std::ptr::null_mut(),
@@ -191,5 +272,79 @@ mod tests {
         assert!(extract(&mods, &folder, 1 << 30, 5).unwrap_err().contains("more than 5 files and folders"));
         assert!(extract(&mods, &folder, 1000, 1000).unwrap_err().contains("unpacks to more than"));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// the RAR archives of the rar-reader crate's own tests (libarchive's), when its source is beside the build
+    fn rar_fixture(name: &str) -> Option<PathBuf> {
+        let dir = std::env::var_os("RAR_FIXTURES")?;
+        let path = Path::new(&dir).join(name);
+        path.is_file().then_some(path)
+    }
+
+    #[test]
+    fn rar_archives_unpack_within_the_bounds() {
+        let Some(archive) = rar_fixture("test_read_format_rar5_multiple_files.rar") else {
+            return;
+        };
+        assert!(is_rar(&archive));
+        let folder = std::env::temp_dir().join(format!("zakuro-rar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        extract_any(&archive, &folder, 1 << 30, 1000).unwrap();
+        let files = std::fs::read_dir(&folder).unwrap().count();
+        assert!(files >= 2, "{files} files");
+        assert!(extract_any(&archive, &folder, 1 << 30, 1).unwrap_err().contains("more than 1 files and folders"));
+        assert!(extract_any(&archive, &folder, 10, 1000).unwrap_err().contains("unpacks to more than"));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn rar_archives_that_cannot_be_unpacked_say_why() {
+        let folder = std::env::temp_dir().join(format!("zakuro-rar-why-{}", std::process::id()));
+        for (name, says) in [
+            ("test_read_format_rar5_encrypted.rar", "needs a password"),
+            ("test_read_format_rar5_encrypted_filenames.rar", "needs a password"),
+            ("test_read_format_rar4_encrypted.rar", "needs a password"),
+            ("test_read_format_rar5_multiarchive.part01.rar", "one part of several"),
+            ("test_read_format_rar5_multiarchive.part02.rar", "one part of several"),
+            ("test_read_format_rar5_bad_tables.rar", "damaged"),
+        ] {
+            let Some(archive) = rar_fixture(name) else {
+                return;
+            };
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let problem = extract_any(&archive, &folder, 1 << 30, 1000).unwrap_err();
+            assert!(problem.contains(says), "{name}: {problem}");
+        }
+        // every archive of the set, the damaged ones too: unpacked or refused, never a panic, nothing outside the folder
+        let dir = std::env::var_os("RAR_FIXTURES").unwrap();
+        let (mut unpacked, mut refused) = (0, 0);
+        for file in std::fs::read_dir(dir).unwrap().flatten() {
+            if file.path().extension().is_none_or(|e| e != "rar") {
+                continue;
+            }
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            match extract_any(&file.path(), &folder, 1 << 30, 100_000) {
+                Ok(()) => unpacked += 1,
+                Err(why) => {
+                    println!("{}: {why}", file.file_name().to_string_lossy());
+                    refused += 1;
+                }
+            }
+        }
+        println!("rar fixtures: {unpacked} unpacked, {refused} refused");
+        assert!(unpacked >= 20, "{unpacked} unpacked, {refused} refused");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_file_that_is_not_rar_goes_to_the_7z_reader() {
+        let file = std::env::temp_dir().join(format!("zakuro-not-rar-{}", std::process::id()));
+        std::fs::write(&file, b"Rar? no").unwrap();
+        assert!(!is_rar(&file));
+        assert!(extract_any(&file, &std::env::temp_dir(), 1, 1).unwrap_err().contains("7z archive can't be read"));
+        std::fs::remove_file(&file).unwrap();
     }
 }

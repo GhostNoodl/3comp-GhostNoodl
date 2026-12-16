@@ -102,7 +102,7 @@ public final class ForkFeaturesCheck {
         require(downloads.size() == 2, "only GameBanana's own current downloads: " + downloads.size());
         ModSearch.Download first = downloads.get(0), second = downloads.get(1);
         require(first.supported() && first.clean && first.size == 167371866L && first.md5.equals("faddd7280b86cd1dc9a8b9f07c46ae68"), "a ZIP with its size and checksum");
-        require(!second.supported() && !second.clean && second.md5.isEmpty(), "a flagged .rar is listed as it is, and not downloaded");
+        require(second.supported() && !second.clean && second.md5.isEmpty(), "a flagged .rar is listed as it is, flagged");
         try { ModSearch.parseMods("<html>"); require(false, "a page that is no answer was read"); }
         catch (java.io.IOException e) { require(e.getMessage().contains("can't be read"), "a page that is no answer is refused"); }
     }
@@ -208,6 +208,10 @@ public final class ForkFeaturesCheck {
     }
 
     static void parts() {
+        for (String name : new String[] {"pack.zip", "Mod.7Z", "textures.rar", "OLD.RAR"})
+            require(new ModSearch.Download(name, "https://gamebanana.com/dl/1", "", "", 10, true).supported(), name + " can be downloaded and added");
+        for (String name : new String[] {"mod.exe", "pack.rar.txt", "notes.pdf", "part.r00"})
+            require(!new ModSearch.Download(name, "https://gamebanana.com/dl/1", "", "", 10, true).supported(), name + " can't");
         long size = 3L * ModSearch.PART + 5;
         require(ModSearch.partCount(size) == 4 && ModSearch.partCount(ModSearch.PART) == 1 && ModSearch.partCount(1) == 1, "a file's parts");
         require(ModSearch.partStart(0) == 0 && ModSearch.partEnd(0, size) == ModSearch.PART - 1, "the first part");

@@ -289,7 +289,7 @@ final class ZipSource implements ImportPlan.Source, Closeable {
 
     /** The file has no ZIP directory at all (a README or picture picked with the ZIPs), as against a damaged ZIP. */
     static final class NotZip extends IOException {
-        NotZip() { super("This file is not a ZIP. Extract it (7z, RAR...) and import the folder instead."); }
+        NotZip() { super("This file is not a ZIP, 7z or RAR archive. Extract it and import the folder instead."); }
     }
     private static IOException notZip() { return new NotZip(); }
     private static IOException damaged() { return new IOException("The ZIP is damaged or incomplete. Download it again."); }

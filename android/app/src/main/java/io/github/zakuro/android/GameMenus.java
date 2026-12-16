@@ -667,7 +667,7 @@ final class GameMenus {
 
     private void askDownload(String id, ModSearch.Download file) {
         if (!file.clean) { say(id, file.file + " was flagged by GameBanana's own scan, so 3comp does not download it."); host.refresh(); return; }
-        if (!file.supported()) { say(id, file.file + " is not a ZIP or 7z archive. Download it in a browser, unpack it and import its folder."); host.refresh(); return; }
+        if (!file.supported()) { say(id, file.file + " is not a ZIP, 7z or RAR archive. Download it in a browser, unpack it and import its folder."); host.refresh(); return; }
         if (file.size > ModSearch.MAX_DOWNLOAD) { say(id, file.file + " is too large to download here. Download it in a browser and import the file."); host.refresh(); return; }
         ask("Download " + file.line() + " from GameBanana and add it to " + EmblemGames.entry(id).name + "? It is checked as an archive you "
                 + "pick yourself is. A mod that changes the game's code needs the code rebuilt, and can be switched off under Mods.",
