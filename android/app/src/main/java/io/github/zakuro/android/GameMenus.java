@@ -683,6 +683,9 @@ final class GameMenus {
         stop = () -> { stopped.set(true); status("Stopping…"); };
         host.refresh();
         int opened = windowGeneration;
+        // a download takes minutes at GameBanana's speed: the screen stays on, as a sleeping device slows the Wi-Fi
+        android.view.Window screen = host.activity().getWindow();
+        screen.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         new Thread(() -> {
             File got = null;
             String problem = null;
@@ -699,6 +702,7 @@ final class GameMenus {
             String why = problem;
             main.post(() -> {
                 doing = null; stop = null;
+                screen.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 if (archive == null) { say(id, why); host.refresh(); return; }
                 // the window closed or moved to another game meanwhile: nothing is added behind the player's back
                 if (opened != windowGeneration) { ModSearch.clear(c); host.refresh(); return; }

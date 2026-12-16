@@ -57,6 +57,11 @@ has packs for it.
 - Gear > **Look for mods and HD textures online** switches all of it off.
 - Code: `ModSearch.java`, and the online list in `GameMenus.java`.
 
+Downloads: GameBanana's file servers give one connection about 1 MB/s at best, and at times one slows to a crawl or
+stops. So a file is fetched in 4 MB parts over four connections; a part whose connection fails or crawls is asked for
+again from where it got to; the line shows the speed and when it is reconnecting; and the screen stays on. What was
+fetched is kept: after a failure or Stop, choosing the same file again carries on instead of starting over.
+
 ### Settings for all games
 
 Gear > **All games**.

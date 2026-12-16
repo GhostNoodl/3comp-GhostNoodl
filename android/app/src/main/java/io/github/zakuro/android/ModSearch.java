@@ -376,62 +376,302 @@ final class ModSearch {
     static void clear(Context c) { GameImport.remove(folder(c)); }
 
     /**
-     * Downloads the file into the cache, replacing any earlier download, and checks its size and MD5 against what
-     * GameBanana's API said. The file it returns is for the import; clear deletes it.
+     * GameBanana's file servers give one connection about 1 MB/s at best and at times far less, and now and then one
+     * stops sending. So a file is fetched in parts over a few connections at once; a part whose connection fails or
+     * crawls is asked for again from where it got to; and what was fetched is kept, so a download that failed or was
+     * stopped carries on when the same file is chosen again.
+     */
+    static final int PART = 4 << 20, CONNECTIONS = 4;
+    /** A connection that brought less than SLOW_BYTES in SLOW_MS is dropped for a new one, at most MAX_SLOW times a download. */
+    private static final long SLOW_MS = 6000, SLOW_BYTES = 600_000;
+    private static final int MAX_SLOW = 12, MAX_TRIES = 5, MAX_RECONNECTS = 80;
+
+    /** The whole length a Content-Range header names ("bytes 0-0/1234"), or -1. */
+    static long totalOf(String contentRange) {
+        if (contentRange == null) return -1;
+        int slash = contentRange.lastIndexOf('/');
+        if (!contentRange.trim().startsWith("bytes") || slash < 0) return -1;
+        try { long n = Long.parseLong(contentRange.substring(slash + 1).trim()); return n > 0 ? n : -1; }
+        catch (NumberFormatException e) { return -1; }
+    }
+
+    static int partCount(long size) { return (int) ((size + PART - 1) / PART); }
+    /** The first byte of a part and its last (inclusive). */
+    static long partStart(int part) { return (long) part * PART; }
+    static long partEnd(int part, long size) { return Math.min(size, partStart(part) + PART) - 1; }
+
+    /**
+     * Which parts of a file are fetched, kept beside it: "p1", what the file is (key), its size, its ETag, then a
+     * character per part (1: fetched). Null from parse when it is for another file or can't be read.
+     */
+    static String partsText(String key, long size, String etag, boolean[] done) {
+        StringBuilder out = new StringBuilder("p1\n").append(key).append('\n').append(size).append('\n').append(etag == null ? "" : etag).append('\n');
+        for (boolean d : done) out.append(d ? '1' : '0');
+        return out.append('\n').toString();
+    }
+
+    static boolean[] parseParts(String text, String key, long size, String etag) {
+        if (text == null) return null;
+        String[] lines = text.split("\n", -1);
+        if (lines.length != 6 || !lines[0].equals("p1") || !lines[1].equals(key) || !lines[2].equals(Long.toString(size))
+                || !lines[3].equals(etag == null ? "" : etag) || lines[4].length() != partCount(size) || !lines[4].matches("[01]*")) return null;
+        boolean[] done = new boolean[lines[4].length()];
+        for (int i = 0; i < done.length; i++) done[i] = lines[4].charAt(i) == '1';
+        return done;
+    }
+
+    /** The progress line: how far, how fast, and that a connection is being made again. */
+    static String progressLine(String name, long done, long size, long bytesPerSecond, boolean reconnecting) {
+        String line = size > 0 ? String.format(Locale.ROOT, "Downloading %s… %d%% of %.1f MB", name, done * 100 / size, size / 1048576.0)
+                : String.format(Locale.ROOT, "Downloading %s… %.1f MB", name, done / 1048576.0);
+        if (bytesPerSecond >= 0) line += String.format(Locale.ROOT, "  ·  %.1f MB/s", bytesPerSecond / 1048576.0);
+        if (reconnecting) line += "  ·  reconnecting…";
+        return line;
+    }
+
+    private static void checkHost(HttpURLConnection http) throws IOException {
+        String host = http.getURL().getHost();
+        if (!host.equals("gamebanana.com") && !host.endsWith(".gamebanana.com")) throw new IOException("The download led away from GameBanana (" + host + ").");
+    }
+
+    /** Where a file really is (its link leads there by redirects), and whether that server gives parts of it. */
+    static final class Source { String url, etag; long size = -1; boolean parts; }
+
+    static Source resolve(Download file) throws IOException {
+        HttpURLConnection http = open(file.url);
+        http.setRequestProperty("Range", "bytes=0-0");
+        http.setRequestProperty("Accept-Encoding", "identity");
+        try {
+            int status = http.getResponseCode();
+            if (status != 200 && status != 206) throw new IOException("The download failed (" + status + ").");
+            checkHost(http);
+            Source s = new Source();
+            s.url = http.getURL().toString();
+            String etag = http.getHeaderField("ETag");
+            // only a strong ETag may go with a part's request (If-Range)
+            s.etag = etag != null && etag.startsWith("\"") && etag.indexOf('\n') < 0 ? etag : null;
+            if (status == 206) s.size = totalOf(http.getHeaderField("Content-Range"));
+            s.parts = s.size > 0;
+            return s;
+        } finally { http.disconnect(); }
+    }
+
+    /** What the connections of one download share. */
+    private static final class Shared {
+        final java.util.concurrent.atomic.AtomicLong bytes = new java.util.concurrent.atomic.AtomicLong();
+        final java.util.concurrent.atomic.AtomicInteger slow = new java.util.concurrent.atomic.AtomicInteger(), reconnects = new java.util.concurrent.atomic.AtomicInteger();
+        volatile boolean stop;
+        volatile long reconnectedAt;
+        volatile IOException failure;
+        int next; // guarded by this
+    }
+
+    private static final String STOPPED = "Stopped.";
+
+    /** Fetches bytes from..to (inclusive) into the file at their place, asking again from where it got to as often as it takes. */
+    private static void fetch(Source src, java.nio.channels.FileChannel out, long from, long to, Shared sh) throws IOException {
+        long at = from;
+        int failures = 0;
+        byte[] buffer = new byte[1 << 16];
+        while (at <= to) {
+            if (sh.stop) throw new IOException(STOPPED);
+            long before = at;
+            HttpURLConnection http = open(src.url);
+            http.setReadTimeout(12000);
+            http.setRequestProperty("Range", "bytes=" + at + "-" + to);
+            http.setRequestProperty("Accept-Encoding", "identity");
+            if (src.etag != null) http.setRequestProperty("If-Range", src.etag);
+            try {
+                int status = http.getResponseCode();
+                // 200: the file changed since the download began (If-Range), or the server stopped giving parts
+                if (status == 200) throw new java.io.FileNotFoundException("The file changed on GameBanana while it was downloading. Try again.");
+                if (status != 206) throw new IOException("The download failed (" + status + ").");
+                checkHost(http);
+                long windowStart = System.nanoTime(), windowBytes = 0;
+                try (InputStream in = http.getInputStream()) {
+                    while (at <= to) {
+                        int n = in.read(buffer, 0, (int) Math.min(buffer.length, to - at + 1));
+                        if (n < 0) throw new IOException("The download was cut short.");
+                        if (sh.stop) throw new IOException(STOPPED);
+                        java.nio.ByteBuffer chunk = java.nio.ByteBuffer.wrap(buffer, 0, n);
+                        for (long pos = at; chunk.hasRemaining(); ) pos += out.write(chunk, pos);
+                        at += n;
+                        sh.bytes.addAndGet(n);
+                        windowBytes += n;
+                        long now = System.nanoTime();
+                        if (now - windowStart >= SLOW_MS * 1_000_000L) {
+                            // crawling: a new connection is often quick again
+                            if (windowBytes < SLOW_BYTES && at <= to && sh.slow.incrementAndGet() <= MAX_SLOW) { sh.reconnectedAt = System.currentTimeMillis(); break; }
+                            windowStart = now; windowBytes = 0;
+                        }
+                    }
+                }
+            } catch (java.io.FileNotFoundException changed) {
+                throw changed;
+            } catch (IOException e) {
+                if (sh.stop) throw new IOException(STOPPED);
+                // one that brought something starts the count again: only a connection that keeps bringing nothing gives up
+                failures = at > before ? 1 : failures + 1;
+                if (failures > MAX_TRIES || sh.reconnects.incrementAndGet() > MAX_RECONNECTS) throw e;
+                sh.reconnectedAt = System.currentTimeMillis();
+                try { Thread.sleep(700L * failures); } catch (InterruptedException stopped) { Thread.currentThread().interrupt(); throw new IOException(STOPPED); }
+            } finally { http.disconnect(); }
+        }
+    }
+
+    private static String md5Of(File file, Progress progress) throws IOException {
+        MessageDigest md5;
+        try { md5 = MessageDigest.getInstance("MD5"); } catch (java.security.NoSuchAlgorithmException e) { throw new IOException(e); }
+        try (InputStream in = Files.newInputStream(file.toPath())) {
+            byte[] buffer = new byte[1 << 16];
+            for (int n; (n = in.read(buffer)) >= 0; ) {
+                if (progress.cancelled()) throw new IOException(STOPPED);
+                md5.update(buffer, 0, n);
+            }
+        }
+        StringBuilder hex = new StringBuilder();
+        for (byte b : md5.digest()) hex.append(String.format(Locale.ROOT, "%02x", b));
+        return hex.toString();
+    }
+
+    /**
+     * Downloads the file into the cache and checks its size and MD5 against what GameBanana's API said. What an
+     * earlier try of the same file fetched is used; anything else there is replaced. The file it returns is for the
+     * import; clear deletes it.
      */
     static File download(Context c, Download file, Progress progress) throws IOException {
         if (!file.supported()) throw new IOException("Only ZIP and 7z archives can be imported.");
         if (file.size > MAX_DOWNLOAD) throw new IOException("This file is too large to download here.");
-        File folder = folder(c);
-        GameImport.remove(folder);
-        GameImport.mkdir(folder);
-        long free = folder.getUsableSpace();
-        // the archive, and about as much again once its pictures are added to the game
-        if (file.size > 0 && free < 2 * file.size + (64L << 20))
-            throw new IOException(String.format(Locale.ROOT, "Downloading and adding this needs about %.1f GB free; this device has %.1f GB.", (2 * file.size) / 1e9, free / 1e9));
-        File target = new File(folder, file.file);
-        boolean ok = false;
+        File folder = folder(c), target = new File(folder, file.file), record = new File(folder, file.file + ".parts");
+        boolean keep = false, ok = false;
+        try {
+            progress.say("Asking GameBanana for " + file.file + "…");
+            Source src = resolve(file);
+            if (src.parts && file.size > 0 && src.size != file.size) throw new IOException("The file isn't the size GameBanana said. Try again later.");
+            if (src.parts && src.size > MAX_DOWNLOAD) throw new IOException("This file is too large to download here.");
+            long size = src.parts ? src.size : file.size;
+            String key = (file.md5.isEmpty() ? file.url : file.md5) + " " + file.file;
+
+            // what an earlier try left, when it is this same file
+            boolean[] done = null;
+            if (src.parts && target.isFile() && target.length() == size && record.isFile() && record.length() < 65536)
+                done = parseParts(new String(Files.readAllBytes(record.toPath()), StandardCharsets.UTF_8), key, size, src.etag);
+            if (done == null) { GameImport.remove(folder); GameImport.mkdir(folder); }
+            long have = 0;
+            if (done != null) for (int i = 0; i < done.length; i++) if (done[i]) have += partEnd(i, size) - partStart(i) + 1;
+            long free = folder.getUsableSpace();
+            // the rest of the archive, and about as much as all of it again once its pictures are added to the game
+            if (size > 0 && free < (size - have) + size + (64L << 20))
+                throw new IOException(String.format(Locale.ROOT, "Downloading and adding this needs about %.1f GB free; this device has %.1f GB.", (2 * size - have) / 1e9, free / 1e9));
+
+            if (src.parts) {
+                keep = true; // from here what is fetched is worth keeping
+                if (done == null) done = new boolean[partCount(size)];
+                fetchParts(src, target, record, key, size, done, have, file.file, progress);
+            } else fetchWhole(file, target, progress);
+
+            if (size > 0 && target.length() != size) { keep = false; throw new IOException("The download was cut short. Try again."); }
+            if (!file.md5.isEmpty()) {
+                progress.say("Checking " + file.file + "…");
+                if (!md5Of(target, progress).equals(file.md5)) { keep = false; throw new IOException("The download doesn't match GameBanana's checksum. Try again."); }
+            }
+            Files.deleteIfExists(record.toPath());
+            ok = true;
+            return target;
+        } catch (java.io.FileNotFoundException changed) {
+            keep = false;
+            throw changed;
+        } catch (java.net.UnknownHostException | java.net.SocketTimeoutException | java.net.ConnectException e) {
+            throw new IOException("GameBanana can't be reached. Check the connection and try again" + (keep ? "; the download carries on from where it got to." : "."), e);
+        } catch (IOException e) {
+            if (GameImport.outOfSpace(e)) { keep = false; throw new IOException("The device ran out of space while downloading."); }
+            if (keep && !STOPPED.equals(e.getMessage())) throw new IOException(e.getMessage() + " Choose the file again to carry on from where it got to.", e);
+            throw e;
+        } finally {
+            if (!ok && !keep) GameImport.remove(folder);
+        }
+    }
+
+    /** The file in parts over CONNECTIONS connections, each finished part written down in the record. */
+    static void fetchParts(Source src, File target, File record, String key, long size, boolean[] done, long have, String name, Progress progress) throws IOException {
+        Shared sh = new Shared();
+        sh.bytes.set(have);
+        try (java.io.RandomAccessFile file = new java.io.RandomAccessFile(target, "rw")) {
+            if (file.length() != size) file.setLength(size);
+            java.nio.channels.FileChannel out = file.getChannel();
+            Runnable worker = () -> {
+                try {
+                    while (!sh.stop) {
+                        int part;
+                        synchronized (sh) {
+                            while (sh.next < done.length && done[sh.next]) sh.next++;
+                            if (sh.next >= done.length) return;
+                            part = sh.next++;
+                        }
+                        fetch(src, out, partStart(part), partEnd(part, size), sh);
+                        synchronized (sh) {
+                            done[part] = true;
+                            out.force(false);
+                            // the record only ever says fetched of a part that is on the storage
+                            File fresh = new File(record.getPath() + ".new");
+                            Files.write(fresh.toPath(), partsText(key, size, src.etag, done).getBytes(StandardCharsets.UTF_8));
+                            Files.move(fresh.toPath(), record.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                        }
+                    }
+                } catch (IOException e) {
+                    synchronized (sh) { if (sh.failure == null) sh.failure = e; }
+                    sh.stop = true;
+                } catch (RuntimeException e) {
+                    synchronized (sh) { if (sh.failure == null) sh.failure = new IOException("The download failed: " + e, e); }
+                    sh.stop = true;
+                }
+            };
+            int left = 0;
+            for (boolean d : done) if (!d) left++;
+            List<Thread> threads = new ArrayList<>();
+            for (int i = 0; i < Math.min(CONNECTIONS, left); i++) { Thread t = new Thread(worker, "emblem-mod-part-" + i); threads.add(t); t.start(); }
+            // this thread tells how it goes, and passes the player's Stop on
+            long lastBytes = have, lastAt = System.nanoTime(), speed = -1;
+            boolean stopped = false;
+            for (boolean running = !threads.isEmpty(); running; ) {
+                running = false;
+                for (Thread t : threads) {
+                    try { t.join(100); } catch (InterruptedException e) { Thread.currentThread().interrupt(); sh.stop = true; stopped = true; }
+                    if (t.isAlive()) running = true;
+                }
+                if (!stopped && progress.cancelled()) { stopped = true; sh.stop = true; }
+                long now = System.nanoTime(), bytes = sh.bytes.get();
+                if (now - lastAt >= 1_500_000_000L) {
+                    long rate = (bytes - lastBytes) * 1_000_000_000L / (now - lastAt);
+                    speed = speed < 0 ? rate : (speed + rate) / 2; // evened out a little
+                    lastBytes = bytes; lastAt = now;
+                }
+                if (running && !stopped) progress.say(progressLine(name, bytes, size, speed, System.currentTimeMillis() - sh.reconnectedAt < 2500));
+            }
+            if (stopped) throw new IOException(STOPPED);
+            if (sh.failure != null) throw sh.failure;
+        }
+    }
+
+    /** The whole file over one connection: for a server that gives no parts. */
+    private static void fetchWhole(Download file, File target, Progress progress) throws IOException {
         HttpURLConnection http = open(file.url);
         try {
             int status = http.getResponseCode();
             if (status != 200) throw new IOException("The download failed (" + status + ").");
-            String host = http.getURL().getHost();
-            if (!host.equals("gamebanana.com") && !host.endsWith(".gamebanana.com")) throw new IOException("The download led away from GameBanana (" + host + ").");
-            MessageDigest md5;
-            try { md5 = MessageDigest.getInstance("MD5"); } catch (java.security.NoSuchAlgorithmException e) { throw new IOException(e); }
+            checkHost(http);
             long done = 0, shown = 0, limit = file.size > 0 ? file.size : MAX_DOWNLOAD;
             try (InputStream in = http.getInputStream(); OutputStream out = Files.newOutputStream(target.toPath())) {
                 byte[] buffer = new byte[1 << 16];
                 for (int n; (n = in.read(buffer)) >= 0; ) {
-                    if (progress.cancelled()) throw new IOException("Stopped.");
+                    if (progress.cancelled()) throw new IOException(STOPPED);
                     done += n;
                     if (done > limit) throw new IOException("The download is larger than GameBanana said.");
                     out.write(buffer, 0, n);
-                    md5.update(buffer, 0, n);
                     long now = System.currentTimeMillis();
-                    if (now - shown > 300) {
-                        shown = now;
-                        progress.say(file.size > 0 ? String.format(Locale.ROOT, "Downloading %s… %d%% of %.1f MB", file.file, done * 100 / file.size, file.size / 1048576.0)
-                                : String.format(Locale.ROOT, "Downloading %s… %.1f MB", file.file, done / 1048576.0));
-                    }
+                    if (now - shown > 300) { shown = now; progress.say(progressLine(file.file, done, file.size, -1, false)); }
                 }
             }
-            if (file.size > 0 && done != file.size) throw new IOException("The download was cut short. Try again.");
-            if (!file.md5.isEmpty()) {
-                StringBuilder hex = new StringBuilder();
-                for (byte b : md5.digest()) hex.append(String.format(Locale.ROOT, "%02x", b));
-                if (!hex.toString().equals(file.md5)) throw new IOException("The download doesn't match GameBanana's checksum. Try again.");
-            }
-            ok = true;
-            return target;
-        } catch (java.net.UnknownHostException | java.net.SocketTimeoutException | java.net.ConnectException e) {
-            throw new IOException("GameBanana can't be reached. Check the connection and try again.", e);
-        } catch (IOException e) {
-            if (GameImport.outOfSpace(e)) throw new IOException("The device ran out of space while downloading.");
-            throw e;
-        } finally {
-            http.disconnect();
-            if (!ok) GameImport.remove(folder);
-        }
+        } finally { http.disconnect(); }
     }
 }

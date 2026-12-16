@@ -24,6 +24,7 @@ public final class ForkFeaturesCheck {
         queue();
         clock();
         removal();
+        parts();
         System.out.println("ForkFeatures: " + checks + " checks passed");
     }
 
@@ -204,5 +205,30 @@ public final class ForkFeaturesCheck {
         }
         require(GameRemoval.extras(files, id).size() == 8, "its mods, build files, shader cache, logo and backdrop");
         GameImport.remove(files);
+    }
+
+    static void parts() {
+        long size = 3L * ModSearch.PART + 5;
+        require(ModSearch.partCount(size) == 4 && ModSearch.partCount(ModSearch.PART) == 1 && ModSearch.partCount(1) == 1, "a file's parts");
+        require(ModSearch.partStart(0) == 0 && ModSearch.partEnd(0, size) == ModSearch.PART - 1, "the first part");
+        require(ModSearch.partStart(3) == 3L * ModSearch.PART && ModSearch.partEnd(3, size) == size - 1, "the last part ends with the file");
+        long covered = 0;
+        for (int i = 0; i < ModSearch.partCount(size); i++) covered += ModSearch.partEnd(i, size) - ModSearch.partStart(i) + 1;
+        require(covered == size, "the parts are the whole file, once");
+        require(ModSearch.totalOf("bytes 0-0/98765432") == 98765432L && ModSearch.totalOf("bytes 5-9/10") == 10, "the length a part's answer names");
+        require(ModSearch.totalOf(null) == -1 && ModSearch.totalOf("bytes 0-0/*") == -1 && ModSearch.totalOf("items 0-0/5") == -1 && ModSearch.totalOf("bytes 0-0/0") == -1, "or none");
+        boolean[] done = {true, false, true, false};
+        String text = ModSearch.partsText("abc file.7z", size, "\"e1\"", done);
+        boolean[] back = ModSearch.parseParts(text, "abc file.7z", size, "\"e1\"");
+        require(back != null && back.length == 4 && back[0] && !back[1] && back[2] && !back[3], "the parts fetched are read back");
+        require(ModSearch.parseParts(text, "other file.7z", size, "\"e1\"") == null, "not for another file");
+        require(ModSearch.parseParts(text, "abc file.7z", size + 1, "\"e1\"") == null, "nor one of another size");
+        require(ModSearch.parseParts(text, "abc file.7z", size, "\"e2\"") == null && ModSearch.parseParts(text, "abc file.7z", size, null) == null, "nor one that changed on the server");
+        require(ModSearch.parseParts(text.replace("1010", "101"), "abc file.7z", size, "\"e1\"") == null && ModSearch.parseParts("junk", "abc file.7z", size, "\"e1\"") == null
+                && ModSearch.parseParts(null, "abc file.7z", size, "\"e1\"") == null, "nor a damaged record");
+        boolean[] plain = ModSearch.parseParts(ModSearch.partsText("k", size, null, done), "k", size, null);
+        require(plain != null && plain[2], "a server without ETags still carries on");
+        require(ModSearch.progressLine("a.7z", 52428800, 104857600, 1572864, false).equals("Downloading a.7z… 50% of 100.0 MB  ·  1.5 MB/s"), "the progress line");
+        require(ModSearch.progressLine("a.7z", 1048576, 0, -1, true).equals("Downloading a.7z… 1.0 MB  ·  reconnecting…"), "with no size and a connection made again");
     }
 }
