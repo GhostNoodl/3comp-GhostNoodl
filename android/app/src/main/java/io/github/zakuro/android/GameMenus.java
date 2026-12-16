@@ -110,6 +110,8 @@ final class GameMenus {
             // out of a mod's files or the choice of page to the list, then out of the list
             if (online.files != null || online.sites != null) { online.mod = null; online.files = null; online.sites = null; }
             else online = null;
+            // the choice of page was all there was (no page chosen yet): there is no list to go back to
+            if (online != null && online.site == null) online = null;
         }
         else return false;
         host.refresh();
@@ -511,6 +513,8 @@ final class GameMenus {
     /** The online list: a mod's files, the choice of the game's page, or the page's HD texture packs and mods. */
     private void fillOnline(Lines out, String id) {
         Online o = online;
+        // never a list without its page: whatever led here, the Mods page shows instead of a crash
+        if (o.files == null && o.sites == null && o.site == null) { online = null; fillMods(out, id); return; }
         if (o.files != null) {
             out.heading(o.mod.name, "picker/icon_mods.png");
             out.say((o.mod.author.isEmpty() ? "" : "By " + o.mod.author + ". ") + (o.mod.category.isEmpty() ? "" : o.mod.category + ". ")
