@@ -409,7 +409,7 @@ impl Presenter for GlPresenter {
                     self.gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
                 }
                 // a top screen the bottom one floats over is dimmed first
-                if self.arrangement.floats_bottom() {
+                if self.arrangement.dims_top() {
                     self.set_veil(super::FLOAT_VEIL);
                     self.draw_part(self.panel_program, 1, viewport, [0.0, 0.0, 1.0, 1.0]);
                     self.set_veil(0.0);

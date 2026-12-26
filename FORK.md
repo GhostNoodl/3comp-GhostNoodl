@@ -67,6 +67,22 @@ stops. So a file is fetched in 4 MB parts over four connections; a part whose co
 again from where it got to; the line shows the speed and when it is reconnecting; and the screen stays on. What was
 fetched is kept: after a failure or Stop, choosing the same file again carries on instead of starting over.
 
+### Fire Emblem Fates on one screen
+
+Fates: Special Edition (US) can use the **One screen** layout: a game's settings > Display > **Screen layout**. The top
+screen fills the display and the touch screen comes in when the game shows something on it:
+
+- in the lower right corner, at half the height, for what is read: the card of the unit under the cursor, the unit list,
+  battle forecasts, and fights up to the EXP bar and level-up;
+- in the middle, larger, for what is touched or read through: tutorials, messages, the conversation log, My Castle and
+  the avatar creator.
+
+A touch beside it sends it away until the game shows something else. What tells the scenes is ported from
+[Haiku](https://github.com/tyle-beep/Haiku) (MIT). Not yet played through on a device.
+
+- Code: `crates/oras-mods/src/fates.rs` (what the game shows), `one_screen.rs` (`Director`, when it comes and goes),
+  `crates/zakuro-gpu/src/backend/mod.rs` (`ScreenLayout::OneScreenCorner`, where it goes).
+
 ### Settings for all games
 
 Gear > **All games**.

@@ -224,11 +224,12 @@ final class EmblemGames {
 
     /**
      * The games the one-screen layout follows from scene to scene (oras-mods' one_screen::game, each at its own
-     * addresses): Gen 6 and its ROM hacks with titles of their own, and the Gen 7 games read on a run (not Moon yet).
+     * addresses): Gen 6 and its ROM hacks with titles of their own, the Gen 7 games read on a run (not Moon yet), and
+     * Fates: Special Edition.
      */
     static boolean oneScreen(Entry e) {
         return e == POKEMON_X || e == POKEMON_Y || e == X_LEGACY || e == Y_LEGACY || e == OMEGA_RUBY || e == ALPHA_SAPPHIRE
-                || e == SUN || e == ULTRA_SUN || e == ULTRA_MOON;
+                || e == SUN || e == ULTRA_SUN || e == ULTRA_MOON || e == FATES;
     }
 
     /**

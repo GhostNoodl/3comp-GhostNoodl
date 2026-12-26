@@ -201,6 +201,9 @@ pub enum ScreenLayout {
     /// over its lower middle while bottom is set (a popup the player opens to
     /// touch it). the bottom screen takes touch only while it shows.
     OneScreen { bottom: bool },
+    /// the top screen alone, with the bottom one small in its lower right corner, to be read at a
+    /// glance: the top screen is not dimmed.
+    OneScreenCorner,
 }
 
 /// the Orientation of both screens. north is up
@@ -256,6 +259,11 @@ impl ScreenFilter {
 impl ScreenLayout {
     /// whether the bottom screen floats over the top one.
     pub fn floats_bottom(self) -> bool {
+        matches!(self, ScreenLayout::OneScreen { bottom: true } | ScreenLayout::OneScreenCorner)
+    }
+
+    /// whether the top screen is dimmed under the bottom one floating over it.
+    pub(crate) fn dims_top(self) -> bool {
         self == ScreenLayout::OneScreen { bottom: true }
     }
 
@@ -270,7 +278,7 @@ impl ScreenLayout {
         match self {
             ScreenLayout::Stacked => (top_width.max(320.0), 480.0),
             ScreenLayout::SideBySide => (top_width + 320.0, 240.0),
-            ScreenLayout::TopOnly | ScreenLayout::OneScreen { .. } => (top_width, 240.0),
+            ScreenLayout::TopOnly | ScreenLayout::OneScreen { .. } | ScreenLayout::OneScreenCorner => (top_width, 240.0),
             ScreenLayout::BottomOnly => (320.0, 240.0),
             ScreenLayout::LargeTop => (top_width + LARGE_TOP_BOTTOM.0 as f32, 240.0),
         }
@@ -288,6 +296,10 @@ const LARGE_TOP_BOTTOM: (u32, u32) = (160, 120);
 /// the one-screen popup's height as a share of the top screen's: big enough
 /// to touch comfortably on a phone, leaving the top screen's edges in view.
 const ONE_SCREEN_POPUP: f32 = 0.75;
+
+/// the corner one's height, as a share of the top screen's: its text is read on a handheld's 6 inch
+/// screen, and most of the top screen stays in view.
+const ONE_SCREEN_CORNER: f32 = 0.5;
 
 /// how dark the top screen goes under the one-screen popup, as a black veil's
 /// alpha: the popup reads as a window over it (PokeDaisy's dim, 0x99 of 0xFF).
@@ -349,6 +361,17 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout, 
             let popup = ONE_SCREEN_POPUP * scale;
             let small = if integer && popup >= 1.0 { popup.floor() } else { popup };
             let x = (top_w * scale - 320.0 * small) / 2.0;
+            Some(Viewport {
+                x: if integer { x.floor() } else { x },
+                y: 240.0 * scale - 240.0 * small,
+                width: 320.0 * small,
+                height: 240.0 * small,
+            })
+        }
+        ScreenLayout::OneScreenCorner => {
+            let corner = ONE_SCREEN_CORNER * scale;
+            let small = if integer && corner >= 1.0 { corner.floor() } else { corner };
+            let x = top_w * scale - 320.0 * small;
             Some(Viewport {
                 x: if integer { x.floor() } else { x },
                 y: 240.0 * scale - 240.0 * small,
@@ -743,6 +766,17 @@ mod tests {
 
     /// one screen fills the window like the top screen alone, and its popup
     /// sits over the top screen's lower middle, inside it.
+    #[test]
+    fn the_corner_screen_sits_in_the_top_screens_corner() {
+        // a 16:9 top screen on a 1080p handheld: half the height, 4:3
+        let wide = 240.0 * 16.0 / 9.0;
+        let (top, bottom) = layout(1920, 1080, ScreenLayout::OneScreenCorner, ScreenOrientation::North, wide, false);
+        let (top, bottom) = (top.unwrap(), bottom.unwrap());
+        assert!((bottom.width - 720.0).abs() < 0.5 && (bottom.height - 540.0).abs() < 0.5, "{bottom:?}");
+        assert!((bottom.x + bottom.width - top.x - top.width).abs() < 0.5 && (bottom.y + bottom.height - top.y - top.height).abs() < 0.5);
+        assert!(ScreenLayout::OneScreenCorner.floats_bottom() && !ScreenLayout::OneScreenCorner.dims_top());
+    }
+
     #[test]
     fn the_one_screen_popup_sits_inside_the_top_screen() {
         let (top, bottom) = layout(1920, 1080, ScreenLayout::OneScreen { bottom: true }, ScreenOrientation::North, TOP_WIDTH, false);

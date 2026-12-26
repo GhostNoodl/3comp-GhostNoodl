@@ -2,6 +2,7 @@
 //! into title.so with the game's own code (3dsrecomp's overrides). Nothing of the game is shipped.
 
 pub mod battle_buttons;
+mod fates;
 pub mod gen6_text;
 pub mod one_screen;
 pub mod scene;
@@ -17,6 +18,8 @@ const SUN: u64 = 0x0004_0000_0016_4800;
 const MOON: u64 = 0x0004_0000_0017_5E00;
 const ULTRA_SUN: u64 = 0x0004_0000_001B_5000;
 const ULTRA_MOON: u64 = 0x0004_0000_001B_5100;
+/// Fire Emblem Fates: Special Edition (USA): no overrides, only the one-screen layout.
+const FATES_SPECIAL: u64 = 0x0004_0000_0017_9800;
 
 /// Native 60 fps: a picture on the refresh the game draws nothing on, with the state halfway
 /// between two of its ticks (docs/oras-60fps-research.md). Written at Alpha Sapphire's addresses.

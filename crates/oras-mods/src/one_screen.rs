@@ -117,6 +117,8 @@ enum Kind {
     Gen6(Gen6),
     /// what the scene's reading tells (crate::scene::Gen7): Gen 7 gets no buttons of ours.
     Gen7(scene::Gen7),
+    /// Fire Emblem Fates: Special Edition (crate::fates), which gets no buttons of ours either.
+    Fates,
 }
 
 /// where a Gen 6 game's memory tells its battle and its field's menus, and where its files keep
@@ -241,6 +243,9 @@ const SUN: Game = Game {
     }),
 };
 
+/// Fates has no modules to tell its scenes: its table is crate::fates's own.
+const FATES: Game = Game { modules: 0, kind: Kind::Fates };
+
 /// the game with this program ID running its cartridge code, or the code of its update whose
 /// remaster version update is, if the layout follows it. An update relinks the code and its
 /// modules, so a table is for one build: none for a build without its own (the layout then
@@ -256,6 +261,7 @@ pub fn game(program_id: u64, update: Option<u16>) -> Option<&'static Game> {
         (crate::ULTRA_SUN | crate::ULTRA_MOON, None) => Some(&ULTRA),
         (crate::ULTRA_SUN, Some(crate::GEN7_UPDATE)) => Some(&ULTRA_SUN_UPDATE),
         (crate::SUN, None) => Some(&SUN),
+        (crate::FATES_SPECIAL, None) => Some(&FATES),
         _ => None,
     }
 }
@@ -399,16 +405,17 @@ impl Game {
             Kind::Gen6(gen6) => gen6,
             Kind::Gen7(gen7) => {
                 let (scene, touch) = gen7.read(&mut peek32, self.modules);
-                return Reading { scene, page: None, touch };
+                return Reading { scene, page: None, touch, ..Reading::default() };
             }
+            Kind::Fates => return crate::fates::reading(&mut peek32),
         };
         let battle = gen6.battle.touch(&mut peek32);
         let menu_up = battle.is_none() && gen6.field_menu.up(&mut peek32);
         let scene = Modules::read(&mut peek32, self.modules, &GEN6).scene(menu_up);
         match battle {
-            Some(BattleTouch::Page(page)) => Reading { scene, page: Some(page), touch: false },
-            Some(BattleTouch::Screen) => Reading { scene, page: None, touch: true },
-            None => Reading { scene, page: None, touch: false },
+            Some(BattleTouch::Page(page)) => Reading { scene, page: Some(page), ..Reading::default() },
+            Some(BattleTouch::Screen) => Reading { scene, touch: true, ..Reading::default() },
+            None => Reading { scene, ..Reading::default() },
         }
     }
 
@@ -423,13 +430,24 @@ pub struct Reading {
     pub page: Option<Page>,
     /// the touch screen holds something the top screen does not show: a battle's bag or party.
     pub touch: bool,
+    /// what touch is for, where a game has several reasons for it (crate::fates): one the player
+    /// sent away comes back for another. 0 where there is one.
+    pub why: u8,
+    /// the reads touch has to last before the touch screen comes in, and the reads it stays once
+    /// touch is gone (0: TOUCH_LET_GO_READS).
+    pub settle: u32,
+    pub linger: u32,
+    /// it is there to be read, not touched: in the corner, the top screen not dimmed.
+    pub glance: bool,
+    /// nothing is on the touch screen but decoration: it goes away at once.
+    pub quiet: bool,
 }
 
 impl Reading {
     /// the same where a page's buttons can't be drawn over the top screen: the page asks for the
     /// touch screen itself.
     pub fn without_pieces(self) -> Reading {
-        Reading { scene: self.scene, page: None, touch: self.touch || self.page.is_some() }
+        Reading { page: None, touch: self.touch || self.page.is_some(), ..self }
     }
 }
 
@@ -456,6 +474,12 @@ pub struct Director {
     /// reads since the game last asked for the touch screen (Reading::touch), while fewer than
     /// TOUCH_LET_GO_READS.
     since_touch: Option<u32>,
+    /// reads in a row the game has asked for the touch screen, and what for.
+    asked: u32,
+    why: u8,
+    /// how it was asked for last: the reads it stays, and whether for a glance.
+    linger: u32,
+    glance: bool,
 }
 
 /// how long the touch screen a battle asked for stays once it no longer asks, in reads: between
@@ -468,7 +492,22 @@ impl Director {
     /// screen open by hand.
     pub fn shows(&mut self, reading: Reading, opened: bool) -> Shows {
         let scene = self.steady.read(reading.scene);
-        self.since_touch = if reading.touch { Some(0) } else { self.since_touch.map(|reads| reads + 1).filter(|&reads| reads < TOUCH_LET_GO_READS) };
+        if reading.touch {
+            self.asked = if self.why == reading.why { self.asked + 1 } else { 1 };
+            if self.why != reading.why {
+                self.why = reading.why;
+                self.dismissed = false;
+            }
+            // one in view already stays for the next reason
+            if self.since_touch.is_some() || self.asked >= reading.settle {
+                self.since_touch = Some(0);
+                self.linger = if reading.linger == 0 { TOUCH_LET_GO_READS } else { reading.linger };
+                self.glance = reading.glance;
+            }
+        } else {
+            self.asked = 0;
+            self.since_touch = self.since_touch.map(|reads| reads + 1).filter(|&reads| reads < self.linger && !reading.quiet);
+        }
         let asks = reading.page.is_none() && (self.since_touch.is_some() || scene == Some(Scene::Menu));
         if !asks {
             self.dismissed = false;
@@ -481,7 +520,8 @@ impl Director {
             return Shows { layout: ScreenLayout::OneScreen { bottom: true }, page: None };
         }
         self.floated = asks && !self.dismissed;
-        Shows { layout: ScreenLayout::OneScreen { bottom: self.floated }, page: reading.page }
+        let glance = self.floated && self.glance && scene != Some(Scene::Menu);
+        Shows { layout: if glance { ScreenLayout::OneScreenCorner } else { ScreenLayout::OneScreen { bottom: self.floated } }, page: reading.page }
     }
 
     /// the player touched outside the touch screen floated over the top one: one that came by
@@ -771,14 +811,14 @@ mod tests {
         assert_eq!((0..30).map(|_| director.shows(menu, false)).last().unwrap().layout, FLOATED);
         // a battle's pages show their pieces over the top screen at once
         let page = Page::Moves { species: 255, slots: TORCHIC, mega: None, cursor: None, several: false };
-        let moves = Reading { scene: Some(Scene::Battle), page: Some(page), touch: false };
+        let moves = Reading { scene: Some(Scene::Battle), page: Some(page), ..Reading::default() };
         assert_eq!(director.shows(moves, false), Shows { layout: ALONE, page: Some(page) });
         // the player's own touch screen hides the buttons and is not the director's to close
         assert_eq!(director.shows(moves, true), Shows { layout: FLOATED, page: None });
         assert!(!director.dismiss());
         // where the buttons can't be drawn the page floats the touch screen in, as the bag does
         assert_eq!(director.shows(moves.without_pieces(), false), Shows { layout: FLOATED, page: None });
-        let bag = Reading { scene: Some(Scene::Battle), page: None, touch: true };
+        let bag = Reading { scene: Some(Scene::Battle), page: None, touch: true, ..Reading::default() };
         assert_eq!(director.shows(bag, false).layout, FLOATED);
         // a moment idle between two pages that use the touch screen keeps it
         let idle = Reading { touch: false, ..bag };
@@ -896,7 +936,7 @@ mod tests {
         }
         // X's bag (menu+0x1EC) is a flags word in Omega Ruby's menu object
         assert_eq!(ORAS.gen6().battle.touch(&mut battle(&ORAS, 0, Some(0x1EC))), None);
-        assert_eq!(XY.reading(battle(&XY, 0, Some(0x1EC))), Reading { scene: None, page: None, touch: true });
+        assert_eq!(XY.reading(battle(&XY, 0, Some(0x1EC))), Reading { scene: None, page: None, touch: true, ..Reading::default() });
     }
 
     #[test]
@@ -956,7 +996,7 @@ mod tests {
     /// so only what the text has can be shown.
     fn buttons_of(page: Page, file: impl Fn(&str) -> Option<Vec<u8>>) -> (BattleButtons, bool) {
         let mut buttons = BattleButtons { fonts: Some(Fonts::host().map_err(|_| ())), ..BattleButtons::default() };
-        let reading = Reading { scene: Some(Scene::Battle), page: Some(page), touch: false };
+        let reading = Reading { scene: Some(Scene::Battle), page: Some(page), ..Reading::default() };
         let ready = buttons.prepare(&ORAS, &reading, memory(&[]), file);
         buttons.show(ready);
         (buttons, ready)

@@ -1119,7 +1119,7 @@ impl VulkanPresenter {
                 device.cmd_draw(command_buffer, 3, 1, 0, 0);
                 // the panels over each top screen drawn, upright only: their places are the top screen's own.
                 // a top screen the bottom one floats over is dimmed first, by a veil over all of it
-                let veil = if self.arrangement.floats_bottom() { super::FLOAT_VEIL } else { 0.0 };
+                let veil = if self.arrangement.dims_top() { super::FLOAT_VEIL } else { 0.0 };
                 if shown != Shown::Bottom && self.orientation == ScreenOrientation::North && (!self.panels.is_empty() || veil > 0.0) {
                     if let Some((descriptor, area, transposed)) = crop(1) {
                         device.cmd_bind_pipeline(command_buffer, vk::PipelineBindPoint::GRAPHICS, self.panel_pipeline);
