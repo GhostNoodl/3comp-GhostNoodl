@@ -41,20 +41,3 @@ src/bottom_scene.rs), under the MIT License:
     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
-
-    ---------------------------------------------------------------------------
-
-    The licence above covers Haiku's own code. Other code in this repository
-    keeps its own licence and copyright notice:
-
-    - vendor/zakuro: Zakuro, Copyright (c) 2026 fearkov, MIT License
-      (vendor/zakuro/LICENSE). Haiku's changes to it are under the licence
-      above.
-    - vendor/3dsrecomp: 3dsrecomp, Copyright (c) 2026 fearkov, MIT License
-      (vendor/3dsrecomp/LICENSE). Haiku's changes to it are under the licence
-      above.
-    - vendor/zakuro/crates/zakuro/data/gamecontrollerdb.txt: SDL_GameControllerDB,
-      zlib License (gamecontrollerdb-LICENSE.txt beside it).
-
-    This repository holds no part of Fire Emblem Fates. Fire Emblem and Fire
-    Emblem Fates are trademarks of Nintendo / Intelligent Systems.
